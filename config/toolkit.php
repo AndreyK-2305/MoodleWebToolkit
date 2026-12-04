@@ -24,6 +24,8 @@ return [
         // Source packages uploaded by the source server's own role, under mwt/<project>/<source>/<sha256>.
         'package_bucket' => env('TOOL_REMOTE_PACKAGE_BUCKET'),
         'package_region' => env('TOOL_REMOTE_PACKAGE_REGION', 'us-east-2'),
+        // Read/write probes are retained unless an administrator explicitly enables their removal.
+        'delete_storage_probes' => (bool) env('TOOL_REMOTE_DELETE_STORAGE_PROBES', false),
         // Suggested for a new AWS SSM connection; the lab's instances live with the bucket.
         'default_region' => env('TOOL_REMOTE_DEFAULT_REGION', env('TOOL_REMOTE_PACKAGE_REGION', 'us-east-2')),
         'call_timeout_seconds' => (int) env('TOOL_REMOTE_CALL_TIMEOUT_SECONDS', 60),

@@ -6,6 +6,7 @@ use App\Domain\Artifacts\SensitiveValueRedactor;
 use App\Domain\Executions\ExecutionEventRecorder;
 use App\Domain\Executions\ExecutionLifecycle;
 use App\Domain\Remote\DTOs\RemoteTarget;
+use App\Enums\ConflictStatus;
 use App\Enums\ConnectionStatus;
 use App\Enums\EventSeverity;
 use App\Enums\ExecutionStatus;
@@ -24,6 +25,7 @@ use App\Models\Server;
 use App\Models\ToolDistribution;
 use App\Models\User;
 use App\Models\Verification;
+use Carbon\CarbonImmutable;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 
@@ -49,6 +51,8 @@ class RemoteConsolidationWorkflow
     /** Applies the administrator's fuzzy identity review with the Consolidator's own validator. */
     public const IDENTITY_COMMAND = 'consolidator.identity-apply';
 
+    public const IDENTITY_RECONCILE_COMMAND = 'consolidator.identity-reconcile';
+
     /** Inspects a plugin outside the catalog on the destination while the Execution waits. */
     public const INSPECT_COMMAND = 'consolidator.plugin-inspect';
 
@@ -57,10 +61,10 @@ class RemoteConsolidationWorkflow
 
     /** Steps run on the destination between two runs, each followed by the next run, and their stage. */
     private const STEP_COMMANDS = [self::APPROVE_COMMAND => '03-plugins', self::NONE_COMMAND => '03-plugins', self::PROMOTE_COMMAND => '03-plugins',
-        self::IDENTITY_COMMAND => '05b-readiness'];
+        self::IDENTITY_COMMAND => '05b-readiness', self::IDENTITY_RECONCILE_COMMAND => '04-identidades'];
 
     public const COMMANDS = [self::COMMAND, self::APPROVE_COMMAND, self::NONE_COMMAND, self::IDENTITY_COMMAND, self::INSPECT_COMMAND,
-        self::PROMOTE_COMMAND, RemoteConsolidationBackup::COMMAND];
+        self::PROMOTE_COMMAND, self::IDENTITY_RECONCILE_COMMAND, RemoteConsolidationBackup::COMMAND, RemoteConsolidationUpgrade::COMMAND];
 
     /** What an inspection's exit code means, as the agent's inspector reports it. */
     private const INSPECTION_ERRORS = [71 => 'el tipo de plugin no está soportado', 72 => 'no se pudo clonar el repositorio o el commit no existe',
@@ -82,7 +86,8 @@ class RemoteConsolidationWorkflow
     private const WORKER_FIELDS = ['phase', 'updated_at_utc', 'workers', 'workers_requested', 'workers_effective', 'completed',
         'completed_with_warnings', 'failed', 'pending', 'total', 'percent'];
 
-    private const CLOSURE_FIELDS = ['closure_status', 'courses_verified', 'total_courses_verified', 'failed_courses'];
+    private const CLOSURE_FIELDS = ['closure_status', 'courses_verified', 'total_courses_verified', 'failed_courses',
+        'benchmark', 'academic_integrity_certified', 'courses_processed', 'incomplete_courses', 'omitted_courses', 'benchmark_policy_sha256'];
 
     public function __construct(
         private readonly RemoteAgentOperations $operations,
@@ -133,6 +138,9 @@ class RemoteConsolidationWorkflow
     {
         $settings = $this->settings($execution);
         $execution->refresh();
+        if (app(RemoteConsolidationUpgrade::class)->state($execution)['state'] === 'RUNNING') {
+            throw new ToolOperationBlocked('Espere a que la actualización del motor quede verificada antes de continuar.');
+        }
         if ($execution->status !== ExecutionStatus::WAITING_USER_ACTION
             || $execution->remoteOperations()->where('communication_state', '!=', RemoteCommunicationState::TERMINATED->value)->exists()) {
             throw new ToolOperationBlocked('Solo se continúa una consolidación que espera una intervención.');
@@ -228,6 +236,11 @@ class RemoteConsolidationWorkflow
         if (! RemoteConsolidationPreparation::selected($execution->toolBinding) || ! in_array($operation->command_key, self::COMMANDS, true)) {
             throw new ToolOperationBlocked('La operación no pertenece a una consolidación remota.');
         }
+        if ($operation->command_key === RemoteConsolidationUpgrade::COMMAND) {
+            app(RemoteConsolidationUpgrade::class)->observe($operation);
+
+            return;
+        }
         // The backup of the site package runs during REVIEW and never moves the Execution itself.
         if ($operation->command_key === RemoteConsolidationBackup::COMMAND) {
             app(RemoteConsolidationBackup::class)->observe($operation);
@@ -299,6 +312,16 @@ class RemoteConsolidationWorkflow
         if ($run->communication_state !== RemoteCommunicationState::TERMINATED) {
             return;
         }
+        // A rejected launch has no process and cannot produce a final report.
+        if ($run->process_id === null && $run->functional_state === RemoteFunctionalState::FAILED
+            && str_starts_with((string) $run->last_error, 'launch_rejected:')) {
+            $reason = $run->last_error === 'launch_rejected:engine_modified'
+                ? 'El Consolidador no pudo iniciarse: los archivos del motor no coinciden con su manifiesto de integridad. Verifique la distribución y prepare de nuevo el destino antes de reintentar.'
+                : 'El servidor rechazó el inicio del Consolidador: '.$run->last_error.'. No se inició un proceso remoto.';
+            $this->close($execution, $run, false, $reason);
+
+            return;
+        }
         if (($report['final'] ?? false) !== true) {
             $this->defer($run, 'CONSOLIDATOR_REPORT_PENDING', 'El Consolidador terminó; falta leer su estado final.');
 
@@ -313,7 +336,13 @@ class RemoteConsolidationWorkflow
         }
         // A blocked stage is a decision for the administrator too: the assistant keeps its
         // checkpoints, and after the correction Continue resumes it; Cancel stays available.
-        if (in_array($run->exit_code, [self::EXIT_WAITING, self::EXIT_BLOCKED], true) && $run->functional_state !== RemoteFunctionalState::CANCELLED) {
+        $basicBackupPause = $run->exit_code === 143
+            && ($execution->fresh()->completion_summary['backup_verification']['mode'] ?? null) === 'basic'
+            && ($execution->fresh()->completion_summary['backup_verification']['operation_uuid'] ?? null) === $run->operation_uuid
+            && ($state['stage'] ?? null) === '16-paquete-sitio'
+            && ($state['status'] ?? null) === 'waiting_manual'
+            && is_string($report['site_package']['package_sha256'] ?? null);
+        if ((in_array($run->exit_code, [self::EXIT_WAITING, self::EXIT_BLOCKED], true) || $basicBackupPause) && $run->functional_state !== RemoteFunctionalState::CANCELLED) {
             $this->wait($execution, $run, $report);
 
             return;
@@ -426,11 +455,27 @@ class RemoteConsolidationWorkflow
             $settings = $this->settings($execution);
             $target = $this->connections->target($this->server($execution, $settings));
             $profile = (string) $settings['destination_profile'];
+            if ($conflict->type === RemoteConsolidationInterventions::IDENTITY_BLOCKERS) {
+                $payload = RemoteAgent::text((string) json_encode([
+                    'operator' => $actor->name.' <'.$actor->email.'>',
+                    'decision_timestamp_utc' => CarbonImmutable::parse($answers['answered_at'])->utc()->format('Y-m-d\TH:i:s\Z'),
+                    'evidence_reference' => 'MoodleWebToolkit: ejecución '.$execution->uuid.', intervención '.$conflict->id,
+                    'snapshot' => $answers['snapshot'], 'mode' => $answers['mode'],
+                    'allow_technical' => $answers['allow_technical'], 'justification' => $answers['justification'],
+                    'allow_profile' => (bool) ($answers['allow_profile'] ?? false),
+                ], JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
+                $this->agentStep($target, 'identity-blockers-submit', [$profile, ...str_split($payload, 150)]);
+                $this->launchStep($execution, $actor, self::IDENTITY_RECONCILE_COMMAND);
+
+                return;
+            }
             if ($conflict->type === RemoteConsolidationInterventions::IDENTITY) {
                 $payload = rtrim(strtr(base64_encode((string) json_encode([
-                    'operator' => $actor->name.' <'.$actor->email.'>', 'decision_timestamp_utc' => now()->utc()->format('Y-m-d\TH:i:s\Z'),
+                    'operator' => $actor->name.' <'.$actor->email.'>', 'decision_timestamp_utc' => CarbonImmutable::parse($answers['answered_at'])->utc()->format('Y-m-d\TH:i:s\Z'),
                     'evidence_reference' => 'MoodleWebToolkit: ejecución '.$execution->uuid.', intervención '.$conflict->id,
                     'decisions' => $answers['decisions'] ?? [],
+                    ...(($answers['mode'] ?? null) === 'IGNORE_ALL' ? ['mode' => 'IGNORE_ALL',
+                        'review_sha256' => $answers['review_sha256'], 'justification' => $answers['justification']] : []),
                 ], JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR)), '+/', '-_'), '=');
                 $this->agentStep($target, 'identity-review-submit', [$profile, ...str_split($payload, 150)]);
                 $this->launchStep($execution, $actor, self::IDENTITY_COMMAND);
@@ -643,7 +688,7 @@ class RemoteConsolidationWorkflow
                 'Continuar sin plugins aceptado; el destino reconstruye Moodle si hace falta y sella el inventario vacío.', 'CONSOLIDATOR_PLUGINS_NONE_ACCEPTED'],
             self::PROMOTE_COMMAND => ['consolidator.plugins_promoted',
                 'Plugins confirmados para el catálogo; el Consolidador los agrega y revalida la etapa de plugins.', 'CONSOLIDATOR_PLUGINS_PROMOTED'],
-            self::IDENTITY_COMMAND => ['consolidator.identity_review_submitted',
+            self::IDENTITY_COMMAND, self::IDENTITY_RECONCILE_COMMAND => ['consolidator.identity_review_submitted',
                 'Revisión de identidades registrada; el Consolidador la valida y la aplica en el destino.', 'CONSOLIDATOR_IDENTITY_REVIEW_SUBMITTED'],
             default => ['consolidator.plugins_approval_requested',
                 'Aprobación de plugins aceptada; el Consolidador sella el inventario en el destino.', 'CONSOLIDATOR_PLUGINS_APPROVED'],
@@ -670,7 +715,7 @@ class RemoteConsolidationWorkflow
                 return;
             }
             $this->events->record($execution, 'consolidator.resumed', $stage,
-                message: ($approval->command_key === self::IDENTITY_COMMAND ? 'Revisión de identidades aplicada' : 'Plugins aprobados')
+                message: (in_array($approval->command_key, [self::IDENTITY_COMMAND, self::IDENTITY_RECONCILE_COMMAND], true) ? 'Revisión de identidades aplicada' : 'Plugins aprobados')
                     .'; el Consolidador reanuda desde sus checkpoints aprobados.',
                 payload: ['operation_uuid' => $operation->operation_uuid, 'stage' => $stage], operation: $operation);
 
@@ -680,6 +725,7 @@ class RemoteConsolidationWorkflow
         $this->wait($execution, $approval, ['state' => ['stage' => $stage, 'status' => 'STEP_FAILED'], 'message' => match ($approval->command_key) {
             // The same prefix as the assistant's own stop, so the review opens again with its candidates.
             self::IDENTITY_COMMAND => 'V8_IDENTITY_REVIEW_REQUIRED: el Consolidador no aceptó la revisión (código '.$code.'); revise las decisiones.',
+            self::IDENTITY_RECONCILE_COMMAND => 'No se pudo validar la revisión de cuentas (código '.$code.'). Se conservan los inventarios originales y la evidencia; revise el motivo del fallo antes de continuar.',
             self::NONE_COMMAND => 'El sellado del inventario sin plugins no se completó en el destino (código '.$code.'); revise el inventario.',
             self::PROMOTE_COMMAND => 'El catálogo no aceptó los plugins inspeccionados (código '.$code.'); revise las propuestas.',
             default => 'La aprobación de plugins no se completó en el destino (código '.$code.'); revise el inventario.',
@@ -730,6 +776,43 @@ class RemoteConsolidationWorkflow
         return hash('sha256', $execution->uuid.'|'.$packages->implode('|').'|'.(is_string($sitePackage) ? $sitePackage : ''));
     }
 
+    public function refreshFailureEvidence(Execution $execution, User $actor): void
+    {
+        if ($execution->status !== ExecutionStatus::WAITING_USER_ACTION || ! RemoteConsolidationPreparation::selected($execution->toolBinding)) {
+            throw new ToolOperationBlocked('El diagnóstico sólo se actualiza mientras la consolidación espera una intervención.');
+        }
+        $run = $this->runs($execution)->last();
+        if ($run === null || $run->communication_state !== RemoteCommunicationState::TERMINATED) {
+            throw new ToolOperationBlocked('Espere a que termine la operación antes de actualizar su diagnóstico.');
+        }
+        $this->observeReport($run);
+        $report = $run->fresh()->evidence['consolidator'] ?? [];
+        $failure = $report['restore_failure'] ?? null;
+        if (! is_array($report['state'] ?? null) || ! isset(RemoteConsolidationPreparation::STAGES[$report['state']['stage'] ?? ''])) {
+            throw new ToolOperationBlocked('El agente no devolvió un estado interpretable. Actualice el agente compatible y vuelva a consultar.');
+        }
+        DB::transaction(function () use ($execution, $actor, $run, $report, $failure): void {
+            $current = Execution::query()->lockForUpdate()->findOrFail($execution->id);
+            if ($current->status !== ExecutionStatus::WAITING_USER_ACTION) {
+                throw new ToolOperationBlocked('El estado cambió mientras se consultaba el diagnóstico.');
+            }
+            $conflict = $current->conflicts()->where('status', ConflictStatus::OPEN)
+                ->where('type', RemoteConsolidationInterventions::GENERIC)->latest('id')->lockForUpdate()->first();
+            if ($conflict !== null && in_array($conflict->details['stage'] ?? null, [null, $report['state']['stage']], true)) {
+                $details = $conflict->details;
+                $details['original_message'] ??= $details['message'] ?? null;
+                $details['message'] = $report['message'];
+                $details['stage'] = $report['state']['stage'];
+                $details['automatic_restore_recovery'] = ($failure['automatic_recovery_supported'] ?? false) === true;
+                $conflict->forceFill(['details' => $details, 'version' => $conflict->version + 1])->save();
+            }
+            AuditLog::query()->create(['actor_id' => $actor->id, 'project_id' => $current->project_id, 'execution_id' => $current->id,
+                'action' => 'CONSOLIDATION_FAILURE_REFRESHED', 'payload' => ['operation_uuid' => $run->operation_uuid,
+                    'stage' => $report['state']['stage'],
+                    'primary_error_class' => $failure['primary_error_class'] ?? null, 'safe_to_retry' => $failure['safe_to_retry'] ?? null]]);
+        }, attempts: 3);
+    }
+
     private function observeReport(RemoteOperation $operation): void
     {
         $settings = $this->settings($operation->execution);
@@ -763,6 +846,25 @@ class RemoteConsolidationWorkflow
         $workers = $this->document($data['workers_status_base64'] ?? null);
         $closure = $this->document($data['closure_summary_base64'] ?? null);
         $site = $this->document($data['site_package_summary_base64'] ?? null);
+        $missingFiles = RemoteConsolidationWarnings::summary($this->document($data['missing_files_summary_base64'] ?? null));
+        $provisionalGroups = RemoteConsolidationWarnings::groupSummary($this->document($data['provisional_groups_summary_base64'] ?? null));
+        $courseIncidents = RemoteConsolidationWarnings::incidentSummary($this->document($data['course_incidents_summary_base64'] ?? null));
+        $sourceModules = RemoteConsolidationWarnings::summary($this->document($data['source_modules_summary_base64'] ?? null));
+        $diagnostic = ($state['stage'] ?? null) === '09-aplicar-piloto'
+            && in_array($state['status'] ?? null, ['blocked', 'failed', 'STEP_FAILED'], true)
+            ? $this->document($data['restore_diagnostic_base64'] ?? null) : null;
+        $failure = null;
+        if (is_array($diagnostic) && is_string($diagnostic['primary_error'] ?? null)) {
+            $failure = [];
+            foreach (['primary_error', 'primary_error_class', 'course_cleanup', 'temp_cleanup', 'generated_at_utc'] as $field) {
+                $failure[$field] = is_string($diagnostic[$field] ?? null) ? mb_substr($this->redactor->redactString($diagnostic[$field]), 0, 1000) : null;
+            }
+            $failure['safe_to_retry'] = is_bool($diagnostic['safe_to_retry'] ?? null) ? $diagnostic['safe_to_retry'] : null;
+            $origin = $diagnostic['primary_exception']['chain'][0] ?? [];
+            $failure['file'] = is_string($origin['file'] ?? null) ? mb_substr($this->redactor->redactString($origin['file']), 0, 240) : null;
+            $failure['line'] = is_int($origin['line'] ?? null) ? $origin['line'] : null;
+            $failure['automatic_recovery_supported'] = $failure['primary_error'] === 'Class "backup_nested_element" not found' && $failure['safe_to_retry'] === false;
+        }
         $paths = [];
         foreach (is_array($state['review_paths'] ?? null) ? $state['review_paths'] : [] as $path) {
             if (is_string($path) && preg_match('#^[A-Za-z0-9_.\\\\/-]{1,200}$#D', $path) === 1 && ! str_contains($path, '..')) {
@@ -779,11 +881,20 @@ class RemoteConsolidationWorkflow
             }
         }
         $message = is_string($state['message'] ?? null) ? mb_substr($this->redactor->redactString($state['message']), 0, 500) : null;
+        if ($failure !== null) {
+            $message = 'La restauración del piloto falló: '.$failure['primary_error'].'. '
+                .($failure['safe_to_retry'] === true ? 'El curso incompleto se eliminó.' : 'La limpieza quedó incompleta y requiere recuperación controlada.');
+        }
         $sitePackage = is_string($site['package_sha256'] ?? null) && preg_match('/^[0-9a-f]{64}$/D', $site['package_sha256']) === 1 ? $site['package_sha256'] : null;
 
         return [
             'state' => $state === null ? null : array_intersect_key($state, array_flip(self::STATE_FIELDS)),
             'message' => $message,
+            'restore_failure' => $failure,
+            'missing_files_summary' => $missingFiles,
+            'provisional_groups_summary' => $provisionalGroups,
+            'course_incidents_summary' => $courseIncidents,
+            'source_modules_summary' => $sourceModules,
             'review_paths' => $paths,
             'workers' => $workers === null ? null : [...array_intersect_key($workers, array_flip(self::WORKER_FIELDS)), 'active' => $active],
             'closure' => $closure === null ? null : [...array_intersect_key($closure, array_flip(self::CLOSURE_FIELDS)),
@@ -816,8 +927,9 @@ class RemoteConsolidationWorkflow
         if ($this->connections->primary($server)?->status !== ConnectionStatus::VALID) {
             throw new ToolOperationBlocked('El servidor de destino debe superar la prueba de conexión.');
         }
-        $distribution = ToolDistribution::query()->where('key', CheckRemoteDestination::DISTRIBUTION_KEY)->where('verification_state', 'VERIFIED')->first();
-        $deployed = $server->metadata['remote_tools'][CheckRemoteDestination::DISTRIBUTION_KEY]['tree_sha256'] ?? null;
+        $key = (string) $settings['distribution_key'];
+        $distribution = ToolDistribution::query()->where('key', $key)->where('verification_state', 'VERIFIED')->first();
+        $deployed = $server->metadata['remote_tools'][$key]['tree_sha256'] ?? null;
         if ($distribution === null || ! is_string($deployed) || ! hash_equals($distribution->distribution_sha256, $deployed)) {
             throw new ToolOperationBlocked('El Consolidador verificado del catálogo no está desplegado en '.$server->name.'.');
         }
@@ -936,7 +1048,7 @@ class RemoteConsolidationWorkflow
             throw new ToolOperationBlocked('La ejecución no tiene un binding de consolidación remota.');
         }
 
-        return $settings;
+        return app(RemoteConsolidationUpgrade::class)->settings($execution, $settings);
     }
 
     private function step(Execution $execution, string $key, ExecutionStepStatus $status): void

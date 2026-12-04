@@ -114,7 +114,7 @@ class RemoteAccessPresenter
 
         $tree = $server->metadata['remote_tools'][CheckRemoteDestination::DISTRIBUTION_KEY]['tree_sha256'] ?? null;
 
-        // The version the catalog key names, for the operator's text (moodle-consolidador-8.2.0-linux-tree).
+        // The version the catalog key names, for the operator's text (moodle-consolidador-8.3.0-linux-tree).
         $version = preg_match('/-(\d+\.\d+\.\d+)-/', CheckRemoteDestination::DISTRIBUTION_KEY, $matches) === 1 ? $matches[1] : null;
 
         return ['deployed' => is_string($tree), 'tree_sha256' => is_string($tree) ? $tree : null, 'version' => $version,
@@ -169,7 +169,7 @@ class RemoteAccessPresenter
         return ['listed_at' => is_string($copias['listed_at'] ?? null) ? $copias['listed_at'] : null,
             'write_locked' => ($copias['write_locked'] ?? false) === true,
             'packages' => array_values(array_map(fn (array $package): array => array_intersect_key($package,
-                array_flip(['name', 'size', 'sidecar_sha256', 'source_package_uuid', 'source_id'])),
+                array_flip(['name', 'size', 'sidecar_sha256', 'source_package_uuid', 'source_id', 'materialization', 'imported_at'])),
                 array_filter(is_array($copias['packages'] ?? null) ? $copias['packages'] : [], 'is_array')))];
     }
 

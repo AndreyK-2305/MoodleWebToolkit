@@ -19,6 +19,15 @@ import {
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { CategoryMapEditor } from '@/components/category-map-editor';
+import { CollectorProgress } from '@/components/collector-progress';
+import type { CollectorProgressReport } from '@/components/collector-progress';
+import type { ExecutionFailure } from '@/components/execution-failure-details';
+import { ExecutionFailureDetails } from '@/components/execution-failure-details';
+import { ExecutionMissingFiles, type MissingFilesSummary } from '@/components/execution-missing-files';
+import { ExecutionProvisionalGroups, type ProvisionalGroupsSummary } from '@/components/execution-provisional-groups';
+import { ExecutionCourseIncidents, type CourseIncidentsSummary } from '@/components/execution-course-incidents';
+import { IdentityBlockerReview } from '@/components/identity-blocker-review';
+import { PagedIdentityReview } from '@/components/paged-identity-review';
 import InputError from '@/components/input-error';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -85,10 +94,19 @@ type Step = {
 };
 
 type ConsolidationData = {
+    missing_files_summary?: MissingFilesSummary | null;
+    provisional_groups_summary?: ProvisionalGroupsSummary | null;
+    course_incidents_summary?: CourseIncidentsSummary | null;
+    source_modules_summary?: MissingFilesSummary | null;
     mode: 'REMOTE_CONSOLIDATION';
     server: string | null;
     destination_profile: string | null;
     workers: string | null;
+    identity_notice?: {
+        technical_pending: number;
+        kept_accounts: number;
+        profile_pending?: number;
+    } | null;
     packages: {
         name: string | null;
         source_id: string | null;
@@ -107,6 +125,8 @@ type ConsolidationData = {
     message: string | null;
     server_message: string | null;
     review_paths: string[];
+    previously_completed_courses?: number;
+    benchmark_authorization?: boolean;
     workers_status: {
         completed?: number;
         total?: number;
@@ -116,6 +136,11 @@ type ConsolidationData = {
         percent?: number;
     } | null;
     closure: {
+        benchmark?: boolean;
+        academic_integrity_certified?: boolean;
+        courses_processed?: number;
+        incomplete_courses?: number;
+        omitted_courses?: number;
         closure_status?: string;
         courses_verified?: number;
         total_courses_verified?: number;
@@ -123,6 +148,7 @@ type ConsolidationData = {
         sources?: number | null;
     } | null;
     site_package_sha256: string | null;
+    backup_verification: { mode: 'basic' | 'exhaustive'; can_change: boolean };
     write_locked: boolean;
     observed_at: string | null;
     backup: {
@@ -136,9 +162,17 @@ type ConsolidationData = {
     can_backup: boolean;
     configuration_version: number | null;
     can_retry: boolean;
+    engine_upgrade?: {
+        available: boolean;
+        state: string | null;
+        target_version: string;
+        description?: string;
+        error: string | null;
+    };
 };
 
 type ExecutionData = {
+    failure: ExecutionFailure | null;
     uuid: string;
     attempt: number;
     status: string;
@@ -159,20 +193,14 @@ type ExecutionData = {
             server: string | null;
             source_profile: string;
             package_name: string;
-            report: {
-                stage: string | null;
-                completed_courses: number | null;
-                total_courses: number | null;
-                failed_courses: number | null;
-                package_ready: boolean;
-            } | null;
+            report: CollectorProgressReport | null;
             operation: {
                 communication_state: string;
                 functional_state: string;
             } | null;
         }[];
         source_cleanup?: {
-            state: 'CLEANED' | 'PENDING' | 'MANUAL';
+            state: 'CLEANED' | 'PENDING' | 'MANUAL' | 'RETAINED';
             freed_bytes: number | null;
         } | null;
         report?: {
@@ -183,6 +211,7 @@ type ExecutionData = {
             package_ready: boolean;
         } | null;
         resume_supported: boolean;
+        resume_available?: boolean;
         configuration_version: number;
         can_fresh_export: boolean;
         operation: {
@@ -231,6 +260,9 @@ type ConflictData = {
               answer_summary?: AnswerSummary;
               candidate_total?: number | null;
               candidates_complete?: boolean;
+              bulk_review_available?: boolean;
+              automatic_restore_recovery?: boolean;
+              candidate_review_sha256?: string | null;
               themes?: string[];
               theme_selected?: string | null;
               theme_default?: string | null;
@@ -278,6 +310,9 @@ type AnswerSummary = {
     merge: number;
     keep_separate: number;
     ignore: number;
+    kept_accounts?: number;
+    technical_pending?: number;
+    profile_pending?: number;
     theme: string | null;
     profile_source?: string | null;
     promoted: number;
@@ -805,7 +840,11 @@ function ExecutionTracker({
         initialExecution.last_event_sequence,
     ]);
 
-    const progress = progressDisplay(execution.status, execution.progress);
+    const progress = progressDisplay(
+        execution.status,
+        execution.progress,
+        execution.collector?.report,
+    );
 
     return (
         <>
@@ -868,14 +907,18 @@ function ExecutionTracker({
                         <FolderTree />
                         <AlertTitle>
                             {execution.consolidation
-                                ? 'Consolidación cerrada en el destino'
+                                ? execution.consolidation.closure?.benchmark
+                                    ? 'Medición cerrada con incidencias'
+                                    : 'Consolidación cerrada en el destino'
                                 : execution.collector
                                   ? 'Paquete fuente auditado'
                                   : 'Revisión académica simulada'}
                         </AlertTitle>
                         <AlertDescription>
                             {execution.consolidation
-                                ? 'El Consolidador verificó y cerró la consolidación; revise su cierre y la copia integral antes de finalizar.'
+                                ? execution.consolidation.closure?.benchmark
+                                    ? 'Terminó la pasada con las incidencias autorizadas. Revise el informe y la copia del contenido restaurado; la integridad académica completa sigue pendiente.'
+                                    : 'El Consolidador verificó y cerró la consolidación; revise su cierre y la copia integral antes de finalizar.'
                                 : execution.collector
                                   ? 'Revise el productor, los hashes y las salidas verificadas antes de finalizar.'
                                   : 'Revise la estructura, proponga únicamente cambios seguros y valide la versión exacta antes de cerrar.'}
@@ -938,6 +981,7 @@ function ExecutionTracker({
                         projectUuid={project.uuid}
                         executionUuid={execution.uuid}
                         consolidation={execution.consolidation}
+                        failure={execution.failure}
                         status={execution.status}
                         panel={panel.kind}
                         canControl={canControl && !updatesPaused}
@@ -1011,6 +1055,13 @@ function ExecutionTracker({
                                         ? `Iniciada ${new Date(execution.started_at).toLocaleString()}`
                                         : 'Esperando a que el worker tome la unidad'}
                                 </p>
+                                {!canControl &&
+                                    !execution.consolidation &&
+                                    execution.failure && (
+                                        <ExecutionFailureDetails
+                                            failure={execution.failure}
+                                        />
+                                    )}
                             </CardContent>
                         </Card>
 
@@ -1656,6 +1707,9 @@ function ExecutionActions({
                 {panel.kind === 'preparing' && <NextInterventionPending />}
 
                 <div className="flex flex-wrap gap-2">
+                    {!execution.consolidation && execution.failure && (
+                        <ExecutionFailureDetails failure={execution.failure} />
+                    )}
                     {execution.collector?.can_fresh_export && (
                         <Button
                             disabled={disabled || freshForm.processing}
@@ -1663,7 +1717,9 @@ function ExecutionActions({
                         >
                             <RotateCcw />{' '}
                             {execution.collector?.mode === 'REMOTE'
-                                ? 'Nueva exportación'
+                                ? execution.collector.resume_available
+                                    ? 'Reanudar recolección'
+                                    : 'Reintentar recolección'
                                 : 'Nueva exportación LAB'}
                         </Button>
                     )}
@@ -1768,15 +1824,27 @@ function ExecutionActions({
                 <Dialog open={finalizeOpen} onOpenChange={setFinalizeOpen}>
                     <DialogContent>
                         <DialogHeader>
-                            <DialogTitle>¿Finalizar el proyecto?</DialogTitle>
+                            <DialogTitle>
+                                ¿Marcar el proyecto como finalizado?
+                            </DialogTitle>
                             <DialogDescription>
-                                El cierre es definitivo: el proyecto queda en
-                                sólo lectura y ya no admite cambios, nuevos
-                                intentos ni respaldos. Los artefactos
-                                verificados siguen disponibles para consulta y
-                                descarga.
+                                El proyecto se marcará como finalizado. Hazlo
+                                solo si ya verificaste el paquete generado.
                             </DialogDescription>
                         </DialogHeader>
+                        <p className="text-muted-foreground text-sm">
+                            Nota: al finalizar, el proyecto pasará a modo de
+                            solo lectura y no se podrán hacer más cambios,
+                            nuevos intentos ni respaldos. Los archivos generados
+                            seguirán disponibles para consulta y descarga.
+                        </p>
+                        {execution.consolidation?.closure?.benchmark && (
+                            <p className="text-muted-foreground text-sm">
+                                Esta pasada conserva incidencias autorizadas
+                                para medición. Finalizarla no certifica que el
+                                contenido académico esté completo.
+                            </p>
+                        )}
                         {execution.consolidation &&
                             execution.consolidation.backup.state !==
                                 'SUCCEEDED' && (
@@ -1824,13 +1892,16 @@ function ExecutionActions({
                         <DialogHeader>
                             <DialogTitle>
                                 {execution.collector?.mode === 'REMOTE'
-                                    ? 'Nueva exportación desde el servidor de origen'
+                                    ? 'Reintentar la recolección en el origen'
                                     : 'Nueva exportación de laboratorio'}
                             </DialogTitle>
                             <DialogDescription>
-                                El Recolector requiere otro intento desde cero.
-                                Se conservará toda la evidencia anterior y se
-                                volverá a comprobar la configuración actual.
+                                {execution.collector?.mode === 'REMOTE'
+                                    ? execution.collector.resume_available
+                                        ? 'Se comprobarán las copias conservadas y se reutilizarán los cursos completados válidos. Los cursos pendientes o con copias incompletas se volverán a procesar.'
+                                        : 'El intento anterior no conserva copias reutilizables. Se generarán nuevamente; si este intento falla, sus copias completadas se conservarán para reanudar.'
+                                    : 'El Recolector de laboratorio requiere otro intento desde cero. Se conservará la evidencia anterior.'}{' '}
+                                Se volverá a comprobar la configuración actual.
                             </DialogDescription>
                         </DialogHeader>
                         <label className="flex gap-2">
@@ -1845,7 +1916,7 @@ function ExecutionActions({
                                 }
                             />
                             {execution.collector?.mode === 'REMOTE'
-                                ? 'Acepto una nueva exportación completa sobre el Moodle de origen'
+                                ? 'Acepto reintentar la recolección reutilizando las copias válidas disponibles'
                                 : 'Acepto una nueva exportación sobre Moodle sintético'}
                         </label>
                         <Button
@@ -1872,7 +1943,9 @@ function ExecutionActions({
                                 );
                             }}
                         >
-                            Confirmar nueva exportación
+                            {execution.collector?.mode === 'REMOTE'
+                                ? 'Confirmar reintento'
+                                : 'Confirmar nueva exportación'}
                         </Button>
                     </DialogContent>
                 </Dialog>
@@ -1932,6 +2005,7 @@ function ConsolidationStatus({
     projectUuid,
     executionUuid,
     consolidation,
+    failure,
     status,
     panel,
     canControl,
@@ -1939,11 +2013,13 @@ function ConsolidationStatus({
     projectUuid: string;
     executionUuid: string;
     consolidation: ConsolidationData;
+    failure: ExecutionFailure | null;
     status: string;
     panel: InterventionPanel<ConflictData>['kind'];
     canControl: boolean;
 }) {
     const backupForm = useForm({});
+    const verificationForm = useForm({ mode: consolidation.backup_verification.mode });
     const retryForm = useForm({ configuration_version: 0 });
     const [retryKey] = useState(() => crypto.randomUUID());
     const workers = consolidation.workers_status;
@@ -1965,6 +2041,23 @@ function ConsolidationStatus({
                 </p>
             </CardHeader>
             <CardContent className="space-y-3 text-sm">
+                {canControl && consolidation.backup_verification.can_change && (
+                    <div className="space-y-2 rounded-lg border p-3">
+                        <Label htmlFor="backup-verification-mode">Comprobación de la copia de seguridad</Label>
+                        <select id="backup-verification-mode" className="bg-background w-full rounded-md border p-2"
+                            value={verificationForm.data.mode}
+                            onChange={(event) => verificationForm.setData('mode', event.target.value as 'basic' | 'exhaustive')}>
+                            <option value="basic">Básica — sin relectura exhaustiva</option>
+                            <option value="exhaustive">Exhaustiva — comprobar todos los datos</option>
+                        </select>
+                        <p className="text-muted-foreground">La básica comprueba estructura y tamaños, y conserva la huella SHA-256 de la copia. La exhaustiva vuelve a leer el contenido para comprobarlo.</p>
+                        <Button variant="outline" disabled={verificationForm.processing}
+                            onClick={() => verificationForm.post(`/projects/${projectUuid}/executions/${executionUuid}/consolidation/backup-verification`, { preserveScroll: true })}>
+                            Aplicar comprobación
+                        </Button>
+                        <InputError message={verificationForm.errors.mode} />
+                    </div>
+                )}
                 <div className="flex flex-wrap items-center gap-2">
                     <span className="font-medium">Etapa:</span>
                     <span>
@@ -2014,6 +2107,91 @@ function ConsolidationStatus({
                         {consolidation.message}
                     </p>
                 )}
+                {consolidation.identity_notice && (
+                    <Alert>
+                        <TriangleAlert />
+                        <AlertTitle>
+                            Datos de cuentas pendientes de revisión manual
+                        </AlertTitle>
+                        <AlertDescription className="space-y-2">
+                            {consolidation.identity_notice.technical_pending >
+                                0 && (
+                                <p>
+                                    Se aprobaron{' '}
+                                    {
+                                        consolidation.identity_notice
+                                            .technical_pending
+                                    }{' '}
+                                    cuenta(s) con dirección no entregable
+                                    «@example.invalid», conservando el correo
+                                    original. No tienen vínculo Google. Después
+                                    de la consolidación deberá revisarse el
+                                    correo y, si corresponde, vincularlas
+                                    manualmente.
+                                </p>
+                            )}
+                            {(consolidation.identity_notice.profile_pending ??
+                                0) > 0 && (
+                                <p>
+                                    {
+                                        consolidation.identity_notice
+                                            .profile_pending
+                                    }{' '}
+                                    cuenta(s) tienen etiquetas «Nombre
+                                    pendiente» o «Apellido pendiente» en los
+                                    campos que estaban vacíos. Deben revisarse
+                                    manualmente. Los datos originales se
+                                    conservaron.
+                                </p>
+                            )}
+                        </AlertDescription>
+                    </Alert>
+                )}
+                {consolidation.missing_files_summary && consolidation.missing_files_summary.total_references > 0 && (
+                    <ExecutionMissingFiles summary={consolidation.missing_files_summary}
+                        url={`/projects/${projectUuid}/executions/${executionUuid}/consolidation/missing-files`} />
+                )}
+                {consolidation.provisional_groups_summary && consolidation.provisional_groups_summary.total_groups > 0 && (
+                    <ExecutionProvisionalGroups summary={consolidation.provisional_groups_summary}
+                        url={'/projects/' + projectUuid + '/executions/' + executionUuid + '/consolidation/missing-files'} />
+                )}
+                {consolidation.course_incidents_summary && consolidation.course_incidents_summary.total_pending_courses > 0 && (
+                    <ExecutionCourseIncidents summary={consolidation.course_incidents_summary}
+                        url={'/projects/' + projectUuid + '/executions/' + executionUuid + '/consolidation/missing-files'}
+                        decisionUrl={canControl ? `/projects/${projectUuid}/executions/${executionUuid}/consolidation/course-recovery` : undefined} />
+                )}
+                {consolidation.source_modules_summary && consolidation.source_modules_summary.total_references > 0 && (
+                    <ExecutionMissingFiles summary={consolidation.source_modules_summary} kind="modules"
+                        url={'/projects/' + projectUuid + '/executions/' + executionUuid + '/consolidation/missing-files'} />
+                )}
+                {canControl && consolidation.engine_upgrade?.available && (
+                    <Alert>
+                        <ShieldAlert />
+                        <AlertTitle>Actualizar y conservar el avance</AlertTitle>
+                        <AlertDescription className="space-y-3">
+                            <p>
+                                La versión {consolidation.engine_upgrade.target_version}. {consolidation.engine_upgrade.description}
+                                Se conservarán los usuarios, el piloto verificado, los respaldos y la configuración.
+                                Después podrá continuar desde esta etapa.
+                            </p>
+                            <Button variant="outline" onClick={() => router.post(
+                                `/projects/${projectUuid}/executions/${executionUuid}/consolidation/engine-upgrade`,
+                                { confirm: true }, { preserveScroll: true },
+                            )}>Actualizar conservando el avance</Button>
+                            {consolidation.engine_upgrade.error && <p>{consolidation.engine_upgrade.error}</p>}
+                        </AlertDescription>
+                    </Alert>
+                )}
+                {consolidation.engine_upgrade?.state === 'RUNNING' && (
+                    <Alert><AlertTitle>Actualizando el motor</AlertTitle><AlertDescription>
+                        Se está transfiriendo y verificando la nueva versión. Espere antes de continuar.
+                    </AlertDescription></Alert>
+                )}
+                {consolidation.engine_upgrade?.state === 'VERIFIED' && (
+                    <Alert><AlertTitle>Motor actualizado y verificado</AlertTitle><AlertDescription>
+                        La versión {consolidation.engine_upgrade.target_version} está lista. El avance anterior se conservó.
+                    </AlertDescription></Alert>
+                )}
                 {consolidation.can_retry && (
                     <Alert>
                         <ShieldAlert />
@@ -2027,43 +2205,88 @@ function ConsolidationStatus({
                                 etapa en que se detuvo. Corrija antes en el
                                 servidor lo que indica el mensaje.
                             </p>
-                            {canControl && (
-                                <Button
-                                    size="sm"
-                                    disabled={retryForm.processing}
-                                    onClick={() => {
-                                        retryForm.transform(() => ({
-                                            configuration_version:
-                                                consolidation.configuration_version ??
-                                                0,
-                                        }));
-                                        retryForm.post(
-                                            `/projects/${projectUuid}/executions/${executionUuid}/consolidation/retry`,
-                                            {
-                                                headers: {
-                                                    'Idempotency-Key': retryKey,
+                            <div className="flex flex-wrap gap-2">
+                                {failure && (
+                                    <ExecutionFailureDetails
+                                        failure={failure}
+                                    />
+                                )}
+                                {canControl && (
+                                    <Button
+                                        size="sm"
+                                        disabled={retryForm.processing}
+                                        onClick={() => {
+                                            retryForm.transform(() => ({
+                                                configuration_version:
+                                                    consolidation.configuration_version ??
+                                                    0,
+                                            }));
+                                            retryForm.post(
+                                                `/projects/${projectUuid}/executions/${executionUuid}/consolidation/retry`,
+                                                {
+                                                    headers: {
+                                                        'Idempotency-Key':
+                                                            retryKey,
+                                                    },
+                                                    preserveScroll: true,
                                                 },
-                                                preserveScroll: true,
-                                            },
-                                        );
-                                    }}
-                                >
-                                    Nuevo intento
-                                </Button>
-                            )}
+                                            );
+                                        }}
+                                    >
+                                        Nuevo intento
+                                    </Button>
+                                )}
+                            </div>
                         </AlertDescription>
                     </Alert>
                 )}
+                {canControl && status === 'WAITING_USER_ACTION' && !failure && (
+                    <Button
+                        variant="outline"
+                        onClick={() => router.post(`/projects/${projectUuid}/executions/${executionUuid}/consolidation/diagnostic`, {}, { preserveScroll: true })}
+                    >
+                        Actualizar diagnóstico del servidor
+                    </Button>
+                )}
+                {!consolidation.can_retry && failure && (
+                    <ExecutionFailureDetails
+                        failure={failure}
+                        refreshUrl={
+                            canControl && status === 'WAITING_USER_ACTION'
+                                ? `/projects/${projectUuid}/executions/${executionUuid}/consolidation/diagnostic`
+                                : undefined
+                        }
+                    />
+                )}
                 {workers && typeof workers.total === 'number' && (
                     <p>
-                        Cursos del lote: {workers.completed ?? 0} de{' '}
+                        Cursos completados en esta pasada: {workers.completed ?? 0} de{' '}
                         {workers.total} · fallidos {workers.failed ?? 0} ·
                         workers {workers.workers_effective ?? '—'}
                     </p>
                 )}
+                {consolidation.stage === '13-aplicar-lote' &&
+                    (consolidation.previously_completed_courses ?? 0) > (workers?.completed ?? 0) && (
+                        <p className="text-muted-foreground text-sm">
+                            Avance de pasadas anteriores: {consolidation.previously_completed_courses} cursos.
+                            Se vuelven a validar sus checkpoints para reutilizarlos.
+                        </p>
+                    )}
+                {(consolidation.benchmark_authorization || closure?.benchmark) && (
+                    <Alert>
+                        <AlertTitle>Importación con incidencias para medición</AlertTitle>
+                        <AlertDescription>
+                            El administrador autorizó continuar con contenido incompleto para medir esta pasada y generar su copia de seguridad.
+                            La integridad académica completa sigue pendiente.
+                            {typeof closure?.incomplete_courses === 'number' && (
+                                <p> Cursos con incidencias: {closure.incomplete_courses}. Cursos sin contenido restaurado: {closure.omitted_courses ?? 0}.</p>
+                            )}
+                        </AlertDescription>
+                    </Alert>
+                )}
                 {closure && (
                     <p>
-                        Cierre: {closure.closure_status ?? '—'} · cursos
+                        Cierre: {closure.benchmark ? 'Medición finalizada con incidencias' : (closure.closure_status ?? '—')} · cursos
                         verificados{' '}
                         {closure.total_courses_verified ??
                             closure.courses_verified ??
@@ -2188,20 +2411,30 @@ function CollectorReview({
                     seguimiento recupera los eventos persistidos al volver.
                 </p>
                 {remote && (
-                    <ul className="space-y-1 text-sm">
+                    <ul className="space-y-3 text-sm">
                         {(execution.collector?.sources ?? []).map((source) => (
-                            <li key={source.package_name}>
-                                <span className="font-medium">
-                                    {source.server ?? '—'}
-                                </span>{' '}
-                                · perfil {source.source_profile} · paquete{' '}
-                                {source.package_name}
-                                {source.report &&
-                                    ` · cursos ${source.report.completed_courses ?? '—'} de ${source.report.total_courses ?? '—'}`}
-                                {source.report?.package_ready &&
-                                    ' · paquete listo'}
-                                {source.operation &&
-                                    ` · ${source.operation.communication_state} · ${source.operation.functional_state}`}
+                            <li
+                                key={source.package_name}
+                                className="space-y-3 rounded-md border p-4"
+                            >
+                                <p>
+                                    <span className="font-medium">
+                                        {source.server ?? '—'}
+                                    </span>{' '}
+                                    · perfil {source.source_profile} · paquete{' '}
+                                    {source.package_name}
+                                    {source.operation &&
+                                        ` · ${source.operation.communication_state} · ${source.operation.functional_state}`}
+                                </p>
+                                <CollectorProgress
+                                    report={source.report}
+                                    active={
+                                        source.operation?.functional_state ===
+                                            'RUNNING' ||
+                                        source.operation?.functional_state ===
+                                            'STARTING'
+                                    }
+                                />
                             </li>
                         ))}
                     </ul>
@@ -2211,9 +2444,12 @@ function CollectorReview({
                         {execution.collector.source_cleanup.state === 'CLEANED'
                             ? `Espacio liberado en el servidor de origen: ${((execution.collector.source_cleanup.freed_bytes ?? 0) / 1048576).toFixed(1)} MiB; se conservan la evidencia y los registros.`
                             : execution.collector.source_cleanup.state ===
-                                'MANUAL'
-                              ? 'No se pudo liberar el espacio en el servidor de origen tras varios intentos; requiere revisión.'
-                              : 'Liberando el espacio de la exportación en el servidor de origen…'}
+                                'RETAINED'
+                              ? 'Se conserva el trabajo en el servidor de origen para reutilizar las copias válidas en el siguiente intento.'
+                              : execution.collector.source_cleanup.state ===
+                                  'MANUAL'
+                                ? 'No se pudo liberar el espacio en el servidor de origen tras varios intentos; requiere revisión.'
+                                : 'Liberando el espacio de la exportación en el servidor de origen…'}
                     </p>
                 )}
                 {remote && report && (
@@ -2250,7 +2486,7 @@ function CollectorReview({
                 )}
                 {execution.retried_from_execution_uuid && (
                     <p className="text-sm">
-                        Nueva exportación desde{' '}
+                        Nuevo intento desde{' '}
                         {execution.retried_from_execution_uuid}
                     </p>
                 )}
@@ -2275,7 +2511,9 @@ function CollectorReview({
                 {['FAILED', 'CANCELLED'].includes(execution.status) && (
                     <p className="text-sm">
                         {remote
-                            ? 'No existe un checkpoint seguro para este paquete. Puede iniciar una nueva ejecución desde el proyecto; la evidencia anterior se conserva.'
+                            ? execution.collector?.resume_available
+                                ? 'Puede reanudar la recolección: se comprobarán los checkpoints conservados y se reutilizarán los cursos completados válidos.'
+                                : 'Este intento no conserva checkpoints reutilizables. Puede reintentar la recolección; las copias válidas de los próximos intentos se conservarán ante errores.'
                             : 'No existe un checkpoint seguro para este paquete. Puede solicitar una nueva exportación conservando la evidencia anterior.'}
                     </p>
                 )}
@@ -2346,6 +2584,37 @@ function ConflictAction({
         decision,
         conflict_version: conflict.version,
     });
+
+    if (
+        conflict.type === 'IDENTITY_REVIEW' &&
+        conflict.intervention?.candidates_complete !== true
+    ) {
+        return (
+            <PagedIdentityReview
+                projectUuid={projectUuid}
+                executionUuid={executionUuid}
+                conflict={conflict}
+                disabled={disabled}
+            />
+        );
+    }
+
+    if (
+        conflict.type === 'IDENTITY_BLOCKERS' ||
+        (conflict.type === 'CONSOLIDATOR_INTERVENTION' &&
+            ['04-identidades', '05-plan-usuarios'].includes(
+                conflict.intervention?.stage ?? '',
+            ))
+    ) {
+        return (
+            <IdentityBlockerReview
+                projectUuid={projectUuid}
+                executionUuid={executionUuid}
+                conflict={conflict}
+                disabled={disabled}
+            />
+        );
+    }
 
     if (
         conflict.intervention &&
@@ -2466,6 +2735,7 @@ const interventionTitles: Record<string, string> = {
     OAUTH2_CONFIGURATION: 'Configurar Google OAuth2 en el Moodle destino',
     PLUGIN_INTERVENTION: 'Plugins requeridos por los orígenes',
     IDENTITY_REVIEW: 'Revisar posibles identidades duplicadas',
+    IDENTITY_BLOCKERS: 'Revisar cuentas y correos pendientes',
     THEME_SELECTION: 'Elegir el theme del Moodle consolidado',
     CATEGORY_MAP: 'Revisar el mapa de categorías del destino',
     CONSOLIDATOR_INTERVENTION: 'Intervención solicitada por el Consolidador',
@@ -2602,7 +2872,9 @@ function ConsolidationIntervention({
                     ? 'Entiendo que el destino continuará sin plugins adicionales'
                     : plugins
                       ? 'Revisé que los plugins instalados cubren los datos de los orígenes'
-                      : 'Completé la intervención indicada en el Moodle destino'}
+                      : details.automatic_restore_recovery
+                        ? 'Entiendo que se validará y recuperará únicamente el piloto incompleto; se conservarán las cuentas ya verificadas'
+                        : 'Completé la intervención indicada en el Moodle destino'}
             </label>
             <div className="flex flex-wrap gap-2">
                 {conflict.allowed_decisions.includes(
@@ -2631,7 +2903,9 @@ function ConsolidationIntervention({
                     >
                         {plugins
                             ? 'Revalidar plugins'
-                            : 'Confirmar intervención y continuar'}
+                            : details.automatic_restore_recovery
+                              ? 'Recuperar piloto y continuar'
+                              : 'Confirmar intervención y continuar'}
                     </Button>
                 )}
             </div>
@@ -2898,6 +3172,8 @@ function AnswersSent({ summary }: { summary?: AnswerSummary | null }) {
               summary.merge > 0 && `${summary.merge} unidas`,
               summary.keep_separate > 0 && `${summary.keep_separate} separadas`,
               summary.ignore > 0 && `${summary.ignore} sin cambios`,
+              (summary.kept_accounts ?? 0) > 0 &&
+                  `${summary.kept_accounts} cuentas conservadas sin fusionar`,
               summary.theme &&
                   (summary.profile_source
                       ? `apariencia «${summary.theme}» con la personalización de ${summary.profile_source}`
@@ -2918,6 +3194,21 @@ function AnswersSent({ summary }: { summary?: AnswerSummary | null }) {
         >
             <p className="font-medium">Respuestas enviadas</p>
             {parts.length > 0 && <p>Decisiones: {parts.join(', ')}.</p>}
+            {(summary?.technical_pending ?? 0) > 0 && (
+                <p className="mt-2 font-medium">
+                    {summary?.technical_pending} cuenta(s) con correo técnico no
+                    entregable: requieren corregir el correo y vincular Google
+                    manualmente. Se conservó el correo original y la aprobación
+                    quedó auditada.
+                </p>
+            )}
+            {(summary?.profile_pending ?? 0) > 0 && (
+                <p className="mt-2 font-medium">
+                    {summary?.profile_pending} cuenta(s) conservadas con «Nombre
+                    pendiente» o «Apellido pendiente». Requieren revisión
+                    manual; los datos originales permanecen intactos.
+                </p>
+            )}
             <p className="text-muted-foreground">
                 El destino las aplica y la consolidación continúa sola; el
                 seguimiento muestra el avance. No necesita hacer nada más aquí.

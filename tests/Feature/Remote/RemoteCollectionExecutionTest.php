@@ -195,6 +195,41 @@ class RemoteCollectionExecutionTest extends DomainTestCase
         $this->assertSame(0, $this->transport->pending());
     }
 
+    public function test_tracking_keeps_course_and_eta_changes_even_when_the_percentage_does_not_change(): void
+    {
+        $execution = $this->startExecution();
+        $export = $execution->remoteOperations()->sole();
+        foreach ([600, 540] as $index => $eta) {
+            $this->queueStatus(RemoteCollectorExport::COMMAND, alive: true);
+            $this->queueReport(['state' => 'running', 'stage' => 'export'], [
+                'stage' => 'course-backups', 'total_courses' => 784, 'completed_courses' => 1, 'failed_courses' => 0,
+                'pending_courses' => 782, 'active_workers' => 1, 'estimated_remaining_seconds' => $eta,
+                'workers' => [['worker' => 1, 'position' => 2, 'course_id' => 101, 'course_elapsed_seconds' => 10 + $index]],
+            ]);
+            dispatch_sync(new ReconcileRemoteAgentOperation($export->id));
+
+            $this->getJson(route('projects.executions.events', [$this->project, $execution]))->assertOk()
+                ->assertJsonPath('execution.collector.sources.0.report.completed_courses', 1)
+                ->assertJsonPath('execution.collector.sources.0.report.total_courses', 784)
+                ->assertJsonPath('execution.collector.sources.0.report.estimated_remaining_seconds', $eta)
+                ->assertJsonPath('execution.collector.sources.0.report.active_workers', 1)
+                ->assertJsonPath('execution.collector.sources.0.report.workers.0.position', 2)
+                ->assertJsonPath('execution.collector.sources.0.report.workers.0.course_id', 101)
+                ->assertJsonPath('execution.collector.sources.0.report.workers.0.course_elapsed_seconds', 10 + $index);
+        }
+        $this->assertSame(1, $execution->events()->where('type', 'collector.progress')->count());
+
+        // A second completed course still rounds down to 0%, but must appear in the event feed.
+        $this->queueStatus(RemoteCollectorExport::COMMAND, alive: true);
+        $this->queueReport(['state' => 'running', 'stage' => 'export'], [
+            'stage' => 'course-backups', 'total_courses' => 784, 'completed_courses' => 2, 'failed_courses' => 0,
+        ]);
+        dispatch_sync(new ReconcileRemoteAgentOperation($export->id));
+        $this->assertSame(0, $execution->fresh()->progress);
+        $this->assertSame(2, $execution->events()->where('type', 'collector.progress')->count());
+        $this->assertSame('Cursos exportados: 2 de 784.', $execution->events()->where('type', 'collector.progress')->reorder('sequence', 'desc')->first()->message);
+    }
+
     public function test_review_is_confirmed_with_reports_and_the_package_left_for_the_administrator(): void
     {
         $execution = $this->reviewedExecution();
@@ -245,15 +280,20 @@ class RemoteCollectionExecutionTest extends DomainTestCase
         $this->assertSame(1, AuditLog::query()->where('action', 'ARTIFACT_DOWNLOADED')->count());
     }
 
-    public function test_failed_attempt_is_exported_again_from_zero_keeping_its_evidence(): void
+    public function test_failed_attempt_reuses_its_preserved_workspace_and_keeps_separate_evidence(): void
     {
         $failed = $this->startExecution();
         $export = $failed->remoteOperations()->sole();
         $this->queueStatus(RemoteCollectorExport::COMMAND, alive: false, exit: ['exit_code' => 3, 'cancel_requested' => false, 'finished_at' => '2026-10-20T12:00:00Z']);
-        $this->queueReport(['state' => 'error', 'stage' => 'export', 'exit_code' => 3, 'source_id' => 'origen-lab'], ['stage' => 'courses']);
+        $this->queueReport(['state' => 'error', 'stage' => 'export', 'exit_code' => 3, 'source_id' => 'origen-lab'],
+            ['stage' => 'course-backups', 'total_courses' => 784, 'completed_courses' => 692, 'failed_courses' => 3], resume: true);
         dispatch_sync(new ReconcileRemoteAgentOperation($export->id));
         $this->assertSame(ExecutionStatus::FAILED, $failed->fresh()->status);
-        $this->getJson(route('projects.executions.events', [$this->project, $failed]))->assertJsonPath('execution.collector.can_fresh_export', true);
+        $this->getJson(route('projects.executions.events', [$this->project, $failed]))
+            ->assertJsonPath('execution.collector.can_fresh_export', true)
+            ->assertJsonPath('execution.collector.resume_available', true)
+            ->assertJsonPath('execution.collector.source_cleanup.state', 'RETAINED');
+        $this->assertNotContains('cleanup', $this->transport->subcommands());
 
         $this->queueLaunch(RemoteCollectorExport::COMMAND);
         $this->postJson(route('projects.executions.fresh-export', [$this->project, $failed]), ['configuration_version' => 2, 'accept_laboratory' => true],
@@ -266,6 +306,51 @@ class RemoteCollectionExecutionTest extends DomainTestCase
         $this->assertSame(1, $retry->remoteOperations()->where('command_key', RemoteCollectorExport::COMMAND)->count());
         $this->assertSame(ExecutionStatus::FAILED, $failed->fresh()->status);
         $this->assertSame(1, $failed->remoteOperations()->count());
+        $retryExport = $retry->remoteOperations()->sole();
+        $this->assertSame($export->operation_uuid, $retryExport->evidence['parameters']['resume']);
+        $this->assertFalse($retry->commands()->sole()->payload['fresh_export']);
+        $this->assertStringContainsString('resume='.$export->operation_uuid, (string) end($this->transport->scripts));
+        $this->postJson(route('projects.executions.fresh-export', [$this->project, $failed]), ['configuration_version' => 2, 'accept_laboratory' => true],
+            ['Idempotency-Key' => 'remote-fresh-export'])->assertOk();
+        $this->assertSame(1, $retry->remoteOperations()->count());
+
+        $this->queueStatus(RemoteCollectorExport::COMMAND, alive: true);
+        $this->queueReport(['state' => 'running', 'stage' => 'course-backups'], [
+            'stage' => 'course-backups', 'total_courses' => 784, 'completed_courses' => 693, 'failed_courses' => 0,
+            'created_courses' => 1, 'reused_courses' => 692, 'resumed_courses' => 692,
+        ], resume: true);
+        dispatch_sync(new ReconcileRemoteAgentOperation($retryExport->id));
+        $this->getJson(route('projects.executions.events', [$this->project, $retry]))
+            ->assertJsonPath('execution.collector.report.completed_courses', 693)
+            ->assertJsonPath('execution.collector.sources.0.report.reused_courses', 692)
+            ->assertJsonPath('execution.collector.sources.0.report.created_courses', 1);
+    }
+
+    public function test_recovery_can_find_an_ancestor_when_the_previous_attempt_failed_before_handoff(): void
+    {
+        $first = $this->startExecution();
+        $original = $first->remoteOperations()->sole();
+        $this->queueStatus(RemoteCollectorExport::COMMAND, alive: false, exit: ['exit_code' => 1, 'cancel_requested' => false, 'finished_at' => '2026-10-20T12:00:00Z']);
+        $this->queueReport(['state' => 'error', 'stage' => 'course-backups'],
+            ['total_courses' => 4, 'completed_courses' => 2], resume: true);
+        dispatch_sync(new ReconcileRemoteAgentOperation($original->id));
+
+        $url = route('projects.executions.fresh-export', [$this->project, $first]);
+        $input = ['configuration_version' => 2, 'accept_laboratory' => true];
+        $this->queueLaunch(RemoteCollectorExport::COMMAND);
+        $this->postJson($url, $input, ['Idempotency-Key' => 'retry-before-handoff'])->assertCreated();
+        $second = Execution::query()->where('retried_from_execution_id', $first->id)->sole();
+        $interrupted = $second->remoteOperations()->sole();
+        $this->queueStatus(RemoteCollectorExport::COMMAND, alive: false, exit: ['exit_code' => 41, 'cancel_requested' => false, 'finished_at' => '2026-10-20T12:01:00Z']);
+        $this->queueReport(['state' => 'error'], ['total_courses' => 4, 'completed_courses' => 0]);
+        dispatch_sync(new ReconcileRemoteAgentOperation($interrupted->id));
+
+        $this->queueLaunch(RemoteCollectorExport::COMMAND);
+        $this->postJson(route('projects.executions.fresh-export', [$this->project, $second]), $input,
+            ['Idempotency-Key' => 'retry-recover-ancestor'])->assertCreated();
+        $third = Execution::query()->where('retried_from_execution_id', $second->id)->sole();
+        $this->assertSame($original->operation_uuid, $third->remoteOperations()->sole()->evidence['parameters']['resume']);
+        $this->assertNotContains('cleanup', $this->transport->subcommands());
     }
 
     public function test_cancellation_during_publication_never_registers_a_package_and_a_new_attempt_reaches_review(): void
@@ -496,13 +581,13 @@ class RemoteCollectionExecutionTest extends DomainTestCase
         $export = $execution->remoteOperations()->sole();
         $this->queueStatus(RemoteCollectorExport::COMMAND, alive: false, exit: ['exit_code' => 3, 'cancel_requested' => false, 'finished_at' => '2026-10-20T12:00:00Z']);
         $this->queueReport(['state' => 'error', 'stage' => 'export', 'exit_code' => 3, 'source_id' => 'origen-lab'], ['stage' => 'courses']);
-        $this->queueCleanup(1_500_000);
         dispatch_sync(new ReconcileRemoteAgentOperation($export->id));
 
         $execution->refresh();
         $this->assertSame(ExecutionStatus::FAILED, $execution->status);
         $this->assertSame(1, $execution->events()->where('type', 'collector.failed')->count());
-        $this->assertSame(1_500_000, $export->fresh()->evidence['cleanup']['freed_bytes']);
+        $this->assertArrayNotHasKey('cleanup', $export->fresh()->evidence);
+        $this->assertNotContains('cleanup', $this->transport->subcommands());
         $this->assertSame(0, $execution->remoteOperations()->where('command_key', RemoteSourcePackagePublisher::COMMAND)->count());
         $this->assertSame(0, SourcePackage::query()->count());
     }
@@ -658,12 +743,12 @@ class RemoteCollectionExecutionTest extends DomainTestCase
      * @param  array<string, mixed>  $progress
      * @param  list<array{name: string, size: int}>  $outputs
      */
-    private function queueReport(array $status, array $progress, array $outputs = [], ?string $sidecar = null, string $package = 'origen-lab'): void
+    private function queueReport(array $status, array $progress, array $outputs = [], ?string $sidecar = null, string $package = 'origen-lab', bool $resume = false): void
     {
         $this->transport->okWith('collector-report', fn (string $script): array => [
             'operation_uuid' => QueuedRemoteTransport::operationUuid($script), 'package' => $package,
             'status_base64' => base64_encode((string) json_encode($status)), 'progress_base64' => base64_encode((string) json_encode($progress)),
-            'outputs' => $outputs, 'sidecar' => $sidecar, 'observed_at' => now()->utc()->toIso8601String(),
+            'outputs' => $outputs, 'sidecar' => $sidecar, 'resume_available' => $resume, 'observed_at' => now()->utc()->toIso8601String(),
         ]);
     }
 

@@ -1,0 +1,49 @@
+# Isolated, synthetic local test destination. Contains no production data or credentials.
+name: mwt-regression-838
+services:
+  db:
+    image: mariadb:11.4
+    environment:
+      MARIADB_ROOT_PASSWORD: synthetic-regression-root
+      MARIADB_DATABASE: regression838
+      MARIADB_USER: regression
+      MARIADB_PASSWORD: synthetic-regression-db
+    command: ['--character-set-server=utf8mb4', '--collation-server=utf8mb4_unicode_ci']
+    volumes:
+      - regression_db:/var/lib/mysql
+    healthcheck:
+      test: ['CMD', 'healthcheck.sh', '--connect', '--innodb_initialized']
+      interval: 3s
+      timeout: 3s
+      retries: 40
+    networks: [regression]
+  moodle:
+    image: moodle-migration-lab-b:5.2
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      MOODLE_DB_HOST: db
+      MOODLE_DB_PORT: '3306'
+      MOODLE_DB_NAME: regression838
+      MOODLE_DB_USER: regression
+      MOODLE_DB_PASSWORD: synthetic-regression-db
+      MOODLE_WWWROOT: http://localhost:18338
+      MOODLE_SITE_NAME: Synthetic regression 838
+      MOODLE_SITE_SHORTNAME: REG838
+      MOODLE_ADMIN_USER: regressionadmin
+      MOODLE_ADMIN_PASSWORD: SyntheticRegression838!
+      MOODLE_ADMIN_EMAIL: regression@example.invalid
+    volumes:
+      - regression_code:/var/www/html
+      - regression_data:/var/www/moodledata
+      - ../scripts:/opt/candidate:ro
+      - ./:/opt/regression:ro
+    networks: [regression]
+networks:
+  regression:
+    internal: true
+volumes:
+  regression_db:
+  regression_code:
+  regression_data:

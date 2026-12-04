@@ -99,6 +99,10 @@ export type ProgressDisplay = {
 export function progressDisplay(
     status: string,
     progress: number | null,
+    courses?: {
+        completed_courses: number | null;
+        total_courses: number | null;
+    } | null,
 ): ProgressDisplay {
     if (status === 'REVIEW') {
         return { label: 'Terminada · en revisión', value: 100, active: false };
@@ -108,8 +112,29 @@ export function progressDisplay(
         return { label: 'Finalizada', value: 100, active: false };
     }
 
+    if (
+        status === 'RUNNING' &&
+        courses?.total_courses != null &&
+        courses.total_courses > 0 &&
+        courses.completed_courses != null
+    ) {
+        progress = Math.max(
+            0,
+            Math.min(
+                100,
+                Math.round(
+                    (courses.completed_courses / courses.total_courses) * 10000,
+                ) / 100,
+            ),
+        );
+    }
+
     if (progress !== null) {
-        return { label: `${progress} %`, value: progress, active: false };
+        return {
+            label: `${progress.toLocaleString('es-CO', { maximumFractionDigits: 2 })} %`,
+            value: progress,
+            active: false,
+        };
     }
 
     switch (status) {

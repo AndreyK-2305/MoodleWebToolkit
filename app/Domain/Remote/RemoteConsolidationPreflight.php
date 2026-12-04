@@ -53,11 +53,11 @@ final class RemoteConsolidationPreflight
         $connection = $this->connections->primary($server)?->status === ConnectionStatus::VALID;
         $checks[] = $this->check('remote.connection', 'Conexión con el servidor de destino', $connection,
             $connection ? 'La última prueba de conexión y del agente fue satisfactoria.' : 'Configura la conexión e instala el agente en '.$server->name.'.');
-        $blocked = $this->blocked();
-        $deployed = $blocked === null && $this->deployed($server);
+        $blocked = $this->blocked($settings['distribution_key']);
+        $deployed = $blocked === null && $this->deployed($server, $settings['distribution_key']);
         $checks[] = $blocked !== null
             ? $this->check('consolidator.distribution', 'Consolidador V8 habilitado en la plataforma', false,
-                'El Consolidador 8.2.0 no está habilitado en el catálogo de herramientas: '.$blocked
+                'El Consolidador seleccionado no está habilitado en el catálogo de herramientas: '.$blocked
                 .' Un administrador de la plataforma debe habilitarlo (php artisan consolidator:enable-remote).')
             : $this->check('consolidator.distribution', 'Consolidador V8 desplegado', $deployed,
                 $deployed ? 'El árbol desplegado coincide con la distribución verificada del catálogo.'
@@ -125,10 +125,10 @@ final class RemoteConsolidationPreflight
             'configuration_version' => $configuration->version, 'options_sha256' => $this->hashes->hash($options),
             'connection' => $connection === null ? null : ['type' => $connection->type, 'status' => $connection->status->value,
                 'configuration_sha256' => $this->hashes->hash($connection->configuration ?? [])],
-            'deployed_sha256' => $server?->metadata['remote_tools'][CheckRemoteDestination::DISTRIBUTION_KEY]['tree_sha256'] ?? null,
+            'deployed_sha256' => $server->metadata['remote_tools'][$options['distribution_key'] ?? CheckRemoteDestination::DISTRIBUTION_KEY]['tree_sha256'] ?? null,
             'destination' => $evidence('remote_destinations'), 'preparation' => $evidence('remote_destination_preparations'),
             'copias' => $evidence('remote_destination_copias'),
-            'distribution_sha256' => ToolDistribution::query()->where('key', CheckRemoteDestination::DISTRIBUTION_KEY)->value('distribution_sha256'),
+            'distribution_sha256' => ToolDistribution::query()->where('key', $options['distribution_key'] ?? CheckRemoteDestination::DISTRIBUTION_KEY)->value('distribution_sha256'),
         ]);
     }
 
@@ -150,7 +150,7 @@ final class RemoteConsolidationPreflight
         $missing = array_values(array_diff($expected, $present));
         $extra = $listed->filter(fn (array $item): bool => ! in_array($item['sidecar_sha256'] ?? null, $expected, true))->pluck('name')->all();
         if ($missing === [] && $extra === []) {
-            return [true, 'copias/ contiene exactamente los '.count($packages).' paquetes configurados con su sello.'];
+            return [true, 'El destino contiene exactamente los '.count($packages).' paquetes configurados con su sello, descargados o ya importados y verificados.'];
         }
         $names = collect($packages)->filter(fn (array $package): bool => in_array($package['sha256'], $missing, true))->pluck('name')->all();
 
@@ -159,9 +159,9 @@ final class RemoteConsolidationPreflight
     }
 
     /** Why the catalog does not let the Consolidator run, or null when it does. */
-    private function blocked(): ?string
+    private function blocked(string $key): ?string
     {
-        $distribution = ToolDistribution::query()->with('toolVersion')->where('key', CheckRemoteDestination::DISTRIBUTION_KEY)
+        $distribution = ToolDistribution::query()->with('toolVersion')->where('key', $key)
             ->where('verification_state', 'VERIFIED')->first();
         if ($distribution === null) {
             return 'su distribución verificada no está registrada.';
@@ -175,10 +175,10 @@ final class RemoteConsolidationPreflight
         return null;
     }
 
-    private function deployed(Server $server): bool
+    private function deployed(Server $server, string $key): bool
     {
-        $distribution = ToolDistribution::query()->where('key', CheckRemoteDestination::DISTRIBUTION_KEY)->where('verification_state', 'VERIFIED')->first();
-        $deployed = $server->metadata['remote_tools'][CheckRemoteDestination::DISTRIBUTION_KEY]['tree_sha256'] ?? null;
+        $distribution = ToolDistribution::query()->where('key', $key)->where('verification_state', 'VERIFIED')->first();
+        $deployed = $server->metadata['remote_tools'][$key]['tree_sha256'] ?? null;
 
         return $distribution !== null && is_string($deployed) && hash_equals($distribution->distribution_sha256, $deployed);
     }

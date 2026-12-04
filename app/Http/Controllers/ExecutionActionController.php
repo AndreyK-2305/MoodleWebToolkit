@@ -7,10 +7,16 @@ use App\Domain\Executions\RequestExecutionCancellation;
 use App\Domain\Executions\ResolveExecutionConflict;
 use App\Domain\Executions\ResumeProjectExecution;
 use App\Domain\Remote\CategoryMapValidator;
+use App\Domain\Remote\RemoteBackupVerification;
 use App\Domain\Remote\RemoteConsolidationBackup;
 use App\Domain\Remote\RemoteConsolidationInterventions;
 use App\Domain\Remote\RemoteConsolidationPreparation;
+use App\Domain\Remote\RemoteConsolidationUpgrade;
+use App\Domain\Remote\RemoteConsolidationWarnings;
 use App\Domain\Remote\RemoteConsolidationWorkflow;
+use App\Domain\Remote\RemoteCourseRecoveryDecision;
+use App\Domain\Remote\RemoteFuzzyIdentityReview;
+use App\Domain\Remote\RemoteIdentityReview;
 use App\Domain\Remote\RetryRemoteConsolidation;
 use App\Exceptions\ExecutionDispatchFailed;
 use App\Exceptions\RemoteAgentUnavailable;
@@ -30,6 +36,92 @@ use Inertia\Inertia;
 
 class ExecutionActionController extends Controller
 {
+    public function missingFiles(Request $request, Project $project, Execution $execution, RemoteConsolidationWarnings $warnings): JsonResponse
+    {
+        $this->ensureBelongsToProject($project, $execution);
+        Gate::authorize('view', $execution);
+        $input = $request->validate(['offset' => ['sometimes', 'integer', 'min:0', 'max:9999999'],
+            'kind' => ['sometimes', Rule::in(['files', 'groups', 'incidents', 'modules'])]]);
+        try {
+            $offset = (int) ($input['offset'] ?? 0);
+
+            return response()->json(match ($input['kind'] ?? 'files') {
+                'groups' => $warnings->groups($execution, $offset),
+                'incidents' => $warnings->incidents($execution, $offset),
+                'modules' => $warnings->modules($execution, $offset),
+                default => $warnings->page($execution, $offset),
+            });
+        } catch (ToolOperationBlocked|RemoteAgentUnavailable $exception) {
+            return response()->json(['message' => $exception->getMessage()], 503);
+        }
+    }
+
+    public function backupVerification(Request $request, Project $project, Execution $execution, RemoteBackupVerification $verification): RedirectResponse
+    {
+        $this->ensureBelongsToProject($project, $execution);
+        Gate::authorize('control', $execution);
+        $input = $request->validate(['mode' => ['required', 'in:basic,exhaustive']]);
+        try {
+            $verification->choose($execution, $request->user(), $input['mode']);
+            Inertia::flash('toast', ['type' => 'success', 'message' => 'Modo de comprobación guardado. La copia generada se conserva.']);
+        } catch (ToolOperationBlocked|RemoteAgentUnavailable $exception) {
+            Inertia::flash('toast', ['type' => 'error', 'message' => $exception->getMessage()]);
+        }
+
+        return to_route('projects.executions.show', [$project->uuid, $execution->uuid]);
+    }
+
+    public function courseRecovery(Request $request, Project $project, Execution $execution, RemoteCourseRecoveryDecision $decisions): RedirectResponse
+    {
+        $this->ensureBelongsToProject($project, $execution);
+        Gate::authorize('control', $execution);
+        $input = $request->validate([
+            'course_key' => ['required', 'regex:/^COURSE-[A-Z0-9_-]+-[A-F0-9]{12}$/D'],
+            'source_backup_sha256' => ['required', 'regex:/^[a-f0-9]{64}$/D'],
+            'decision' => ['required', 'in:preserve_badges,omit_badges,omit_incomplete_quiz_attempts,omit_empty_scorm'],
+            'attempts_sha256' => ['required_if:decision,omit_incomplete_quiz_attempts', 'regex:/^[a-f0-9]{64}$/D'],
+            'source_module_id' => ['required_if:decision,omit_empty_scorm', 'integer', 'min:1'],
+        ]);
+        try {
+            if (isset($input['source_module_id'])) {
+                $input['source_module_id'] = (int) $input['source_module_id'];
+            }
+            $decisions->choose($execution, $request->user(), $input);
+            Inertia::flash('toast', ['type' => 'success', 'message' => 'Decisión guardada. Puede continuar la ejecución.']);
+        } catch (ToolOperationBlocked|RemoteAgentUnavailable $exception) {
+            Inertia::flash('toast', ['type' => 'error', 'message' => $exception->getMessage()]);
+        }
+
+        return to_route('projects.executions.show', [$project->uuid, $execution->uuid]);
+    }
+
+    public function upgradeEngine(Request $request, Project $project, Execution $execution, RemoteConsolidationUpgrade $upgrade): RedirectResponse
+    {
+        $this->ensureBelongsToProject($project, $execution);
+        Gate::authorize('control', $execution);
+        $request->validate(['confirm' => ['required', 'accepted']]);
+        try {
+            $upgrade->request($execution, $request->user());
+        } catch (ToolOperationBlocked $exception) {
+            Inertia::flash('toast', ['type' => 'error', 'message' => $exception->getMessage()]);
+        }
+
+        return to_route('projects.executions.show', [$project->uuid, $execution->uuid]);
+    }
+
+    public function refreshFailure(Request $request, Project $project, Execution $execution, RemoteConsolidationWorkflow $workflow): RedirectResponse
+    {
+        $this->ensureBelongsToProject($project, $execution);
+        Gate::authorize('control', $execution);
+        try {
+            $workflow->refreshFailureEvidence($execution, $request->user());
+        } catch (ToolOperationBlocked|RemoteAgentUnavailable $exception) {
+            Inertia::flash('toast', ['type' => 'error', 'message' => $exception->getMessage()]);
+        }
+
+        return to_route('projects.executions.show', [$project->uuid, $execution->uuid]);
+    }
+
     public function freshExport(Request $request, Project $project, Execution $execution, RetryCollectorExecution $retry): JsonResponse|RedirectResponse
     {
         $this->ensureBelongsToProject($project, $execution);
@@ -42,7 +134,7 @@ class ExecutionActionController extends Controller
         }
 
         return $this->response($request, $project, $result->execution, $result->created,
-            $result->created ? 'Nueva exportación desde cero; la evidencia del intento anterior se conserva.' : 'El nuevo intento ya estaba registrado.', 201);
+            $result->created ? 'Nuevo intento registrado; se conserva la evidencia anterior.' : 'El nuevo intento ya estaba registrado.', 201);
     }
 
     /**
@@ -56,13 +148,51 @@ class ExecutionActionController extends Controller
         $this->ensureBelongsToProject($project, $execution);
         abort_unless($conflict->execution_id === $execution->getKey(), 404);
         abort_unless(in_array($conflict->type, [RemoteConsolidationInterventions::IDENTITY, RemoteConsolidationInterventions::THEMES,
-            RemoteConsolidationInterventions::PLUGINS, RemoteConsolidationInterventions::CATEGORY_MAP], true), 404);
+            RemoteConsolidationInterventions::PLUGINS, RemoteConsolidationInterventions::CATEGORY_MAP, RemoteConsolidationInterventions::IDENTITY_BLOCKERS], true), 404);
         Gate::authorize('control', $execution);
         $request->merge(['idempotency_key' => $request->header('Idempotency-Key')]);
         $details = $conflict->details ?? [];
         abort_unless(in_array('APPLY_ANSWERS', is_array($details['allowed_decisions'] ?? null) ? $details['allowed_decisions'] : [], true), 422);
         $base = ['conflict_version' => ['required', 'integer', 'min:1'], 'idempotency_key' => $this->idempotencyRules()];
-        if ($conflict->type === RemoteConsolidationInterventions::PLUGINS) {
+        if ($conflict->type === RemoteConsolidationInterventions::IDENTITY_BLOCKERS) {
+            $input = $request->validate([...$base, 'snapshot' => ['required', 'regex:/^[a-f0-9]{64}$/D'],
+                'mode' => ['required', Rule::in(['KEEP_ALL'])], 'allow_technical' => ['required', 'boolean'],
+                'allow_profile' => ['sometimes', 'boolean'],
+                'justification' => ['required', 'string', 'min:3', 'max:500'], 'confirm' => ['required', 'accepted']]);
+            try {
+                $page = app(RemoteIdentityReview::class)->page($execution, $conflict);
+            } catch (ToolOperationBlocked|RemoteAgentUnavailable $exception) {
+                throw ValidationException::withMessages(['identity_review' => $exception->getMessage()]);
+            }
+            if (! hash_equals($page['snapshot'], $input['snapshot'])) {
+                throw ValidationException::withMessages(['identity_review' => 'La revisión cambió. Actualice las cuentas antes de confirmar.']);
+            }
+            if (($page['can_keep_all'] ?? false) !== true
+                || ((int) ($page['email_blocking'] ?? $page['blocking']) > 0 && ! $input['allow_technical'])
+                || ((int) ($page['profile_blocking'] ?? 0) > 0 && ! ($input['allow_profile'] ?? false))) {
+                throw ValidationException::withMessages(['identity_review' => 'Revise los bloqueos y apruebe expresamente los correos técnicos pendientes.']);
+            }
+            $answers = ['snapshot' => $input['snapshot'], 'mode' => 'KEEP_ALL', 'allow_technical' => (bool) $input['allow_technical'],
+                'allow_profile' => (bool) ($input['allow_profile'] ?? false),
+                'justification' => $input['justification'], 'kept_accounts' => (int) ($page['affected_accounts'] ?? $page['total']),
+                'technical_pending' => (int) ($page['technical_pending'] ?? 0) + (int) ($page['email_blocking'] ?? $page['blocking']),
+                'profile_pending' => (int) ($page['technical_profile_pending'] ?? 0) + (int) ($page['profile_blocking'] ?? 0)];
+        } elseif ($conflict->type === RemoteConsolidationInterventions::IDENTITY && $request->input('mode') === 'IGNORE_ALL') {
+            abort_unless(($details['bulk_review_available'] ?? false) === true, 422);
+            $input = $request->validate([...$base, 'mode' => ['required', Rule::in(['IGNORE_ALL'])],
+                'review_sha256' => ['required', 'regex:/^[a-f0-9]{64}$/D'], 'justification' => ['required', 'string', 'min:3', 'max:500'],
+                'confirm' => ['required', 'accepted']]);
+            try {
+                $page = app(RemoteFuzzyIdentityReview::class)->page($execution, $conflict);
+            } catch (ToolOperationBlocked|RemoteAgentUnavailable $exception) {
+                throw ValidationException::withMessages(['identity_review' => $exception->getMessage()]);
+            }
+            if (! hash_equals($page['review_sha256'], $input['review_sha256'])) {
+                throw ValidationException::withMessages(['identity_review' => 'Las coincidencias cambiaron. Actualice la revisión antes de confirmar.']);
+            }
+            $answers = ['mode' => 'IGNORE_ALL', 'review_sha256' => $input['review_sha256'], 'justification' => $input['justification'],
+                'review_total' => (int) $page['total']];
+        } elseif ($conflict->type === RemoteConsolidationInterventions::PLUGINS) {
             // Only components inspected on the destination, whose proposal the administrator reviewed.
             $proposed = array_keys(is_array($details['proposals'] ?? null) ? $details['proposals'] : []);
             $input = $request->validate([...$base, 'promote' => ['required', 'array', 'min:1', 'max:10'],

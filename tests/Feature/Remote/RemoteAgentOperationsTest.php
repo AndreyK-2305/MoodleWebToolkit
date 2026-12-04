@@ -201,6 +201,23 @@ class RemoteAgentOperationsTest extends DomainTestCase
         $this->assertNull($foreign->process_id);
     }
 
+    public function test_integrity_rejection_after_an_unconfirmed_launch_is_definitive(): void
+    {
+        $this->transport->unreachable();
+        $operation = $this->launch();
+        $this->assertNull($operation->process_id);
+        $this->transport->error('status', 'operation_not_found');
+        $this->transport->error('launch', 'engine_modified');
+        $rejected = app(RemoteAgentOperations::class)->reconcile($operation);
+        $this->assertSame(RemoteCommunicationState::TERMINATED, $rejected->communication_state);
+        $this->assertSame(RemoteFunctionalState::FAILED, $rejected->functional_state);
+        $this->assertSame('launch_rejected:engine_modified', $rejected->last_error);
+        $this->assertNull($rejected->process_id);
+        $this->assertNull($rejected->exit_code);
+        $this->assertNull($rejected->next_poll_at);
+        $this->assertSame(0, $this->transport->pending());
+    }
+
     public function test_cancellation_intent_is_durable_and_repeated_after_a_lost_call(): void
     {
         $this->queueLaunch();
@@ -238,6 +255,20 @@ class RemoteAgentOperationsTest extends DomainTestCase
         $this->assertSame('linea 1', $messages[0]);
         $this->assertStringNotContainsString('hunter2', $messages[1]);
         $this->assertSame(strlen("linea 1\npassword=hunter2\n"), $operation->fresh()->evidence['log_offsets']['stdout']);
+    }
+
+    public function test_failure_excerpt_is_kept_even_when_normal_logs_could_not_be_collected(): void
+    {
+        $this->queueLaunch();
+        $operation = $this->launch();
+        $this->transport->okWith('status', fn (string $script): array => [...$this->statusData(QueuedRemoteTransport::operationUuid($script), alive: false,
+            exit: ['exit_code' => 1, 'cancel_requested' => false, 'finished_at' => '2026-10-19T12:00:00Z']),
+            'stdout_bytes' => 1000000, 'failure_tail_base64' => base64_encode("ZipArchive::close(): No space left on device\npassword=secret-value")]);
+        $this->transport->unreachable(); // Normal log collection cannot catch up.
+        $result = app(RemoteAgentOperations::class)->reconcile($operation);
+        $this->assertSame(RemoteFunctionalState::FAILED, $result->functional_state);
+        $this->assertStringContainsString('No space left on device', $result->evidence['failure_tail']);
+        $this->assertStringNotContainsString('secret-value', $result->evidence['failure_tail']);
     }
 
     public function test_scheduler_routes_remote_operations_to_the_agent(): void

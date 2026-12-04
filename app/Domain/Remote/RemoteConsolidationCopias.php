@@ -108,7 +108,7 @@ class RemoteConsolidationCopias
                 $name = is_string($fetch['package_name'] ?? null) ? $fetch['package_name'] : null;
 
                 return ['state' => 'FETCHING', 'ready' => $ready, 'total' => $total, 'current' => $name, 'missing' => $names,
-                    'detail' => 'Trayendo '.($name ?? 'un paquete').' desde S3 a copias/ ('.$ready.' de '.$total.' listos).'];
+                    'detail' => 'Trayendo '.($name ?? 'un paquete').' desde S3 y verificando su importación ('.$ready.' de '.$total.' listos).'];
             }
         }
         $failed = collect($missing)->first(fn (array $package): bool => in_array($fetches[$package['uuid']]['state'] ?? null, ['FAILED', 'UNKNOWN', 'CANCELLED'], true));
@@ -133,6 +133,9 @@ class RemoteConsolidationCopias
     private function nextMissing(Server $server, string $profile, array $configured): ?array
     {
         $present = $this->present($server, $profile);
+        // Largest first minimizes the overlap of an incoming ZIP and the packages already extracted.
+        $sizes = SourcePackage::query()->whereIn('uuid', array_column($configured, 'uuid'))->pluck('size_bytes', 'uuid');
+        usort($configured, fn (array $left, array $right): int => ((int) ($sizes[$right['uuid']] ?? 0)) <=> ((int) ($sizes[$left['uuid']] ?? 0)));
         foreach ($configured as $package) {
             if (! in_array($package['sha256'], $present, true)) {
                 return $package;

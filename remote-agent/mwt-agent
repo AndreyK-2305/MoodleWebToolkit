@@ -10,7 +10,7 @@
 set -euo pipefail
 umask 077
 
-readonly AGENT_VERSION="1.17.3"
+readonly AGENT_VERSION="1.29.0"
 readonly SCHEMA="mwt-agent.v1"
 readonly STATE_DIR="${MWT_AGENT_STATE_DIR:-/var/lib/mwt-agent}"
 readonly OPS_DIR="${STATE_DIR}/ops"
@@ -325,6 +325,16 @@ engine_intact() {
         | sha256sum --quiet --check - >/dev/null 2>&1)
 }
 
+# Re-pointing a profile does not replace its runtime. The shipped manifest must
+# match the selected immutable tool before an existing runtime can be launched.
+engine_matches_tool() {
+    local runtime=$1 tree=$2 stored
+    stored=$(compgen -G "$TOOLS_DIR/moodle-consolidador-*/$tree" | head -n 1) || return 1
+    [[ -n $stored && -f $runtime/FILES.sha256 && ! -L $runtime/FILES.sha256
+        && -f $stored/FILES.sha256 && ! -L $stored/FILES.sha256 ]] || return 1
+    cmp -s "$runtime/FILES.sha256" "$stored/FILES.sha256"
+}
+
 # The Consolidator resolved its plugin lock from the sources' needs and it asks for
 # nothing: no catalog plugin and no unknown component. The needs document, when the
 # assistant has not archived it after a failed validation, must be empty as well.
@@ -383,19 +393,21 @@ registered_argv() {
             REGISTERED_ARGV=(bash -c 'for ((i = 1; i <= $1; i++)); do printf "linea %d\n" "$i"; done; printf "fin\n" >&2' diagnostic-lines "${params[count]}")
             ;;
         collector.742)
-            [[ ${#params[@]} == 4 && ${params[distribution]:-} =~ $SHA_RE && ${params[source]:-} =~ $SOURCE_RE
+            [[ (${#params[@]} == 4 || (${#params[@]} == 5 && ${params[resume]:-} =~ $UUID_RE)) && ${params[distribution]:-} =~ $SHA_RE && ${params[source]:-} =~ $SOURCE_RE
                 && ${params[package]:-} =~ ^[a-z][a-z0-9_-]{0,63}$ && ${params[workers]:-} =~ ^(auto|[1-4])$ ]] || fail invalid_parameter
-            local tool="$TOOLS_DIR/$COLLECTOR_TOOL_KEY/${params[distribution]}" work="$OP_DIR/work"
+            local tool="$TOOLS_DIR/$COLLECTOR_TOOL_KEY/${params[distribution]}" work="$OP_DIR/work" diagnostics="$OP_DIR/diagnostics"
             [[ -f $tool/EXPORTAR-ORIGEN.sh ]] || fail tool_not_installed
             # Re-verified on every launch: a modified tree never runs.
             (($(unsafe_entries "$tool") == 0)) && [[ $(tree_hash "$tool") == "${params[distribution]}" ]] || fail tool_hash_mismatch
             load_source "${params[source]}"
-            source_exec "$tool:ro" "$work"
-            # The wrapper runs as root under systemd: it opens only traversal to the
-            # operation directory and gives the work area to the source's runtime user.
-            # shellcheck disable=SC2016
-            REGISTERED_ARGV=(bash -c 'chmod 0711 "$1" && install -d -o "$2" -g "$2" -m 0700 "$3" "$3/output" "$3/tmp" && shift 3 && exec "$@"'
-                collector-prepare "$OP_DIR" "$SRC_RUN_AS" "$work" "${SRC_EXEC[@]}"
+            source_exec "$tool:ro" "$work" "$diagnostics:ro"
+            command -v flock >/dev/null 2>&1 || fail collector_lock_unavailable
+            if [[ -n ${params[resume]:-} ]]; then
+                [[ ${params[resume]} != "${OP_DIR##*/}" ]] || fail invalid_resume_operation
+                collector_recovery_check "${params[resume]}" "${params[source]}" "${params[package]}" "${params[distribution]}"
+            fi
+            REGISTERED_ARGV=(bash "$SELF_PATH" __collector-execute "${OP_DIR##*/}" "${params[resume]:-none}" "$SRC_RUN_AS" "${params[package]}" "${SRC_EXEC[@]}"
+                bash -c 'export PHP_INI_SCAN_DIR="${PHP_INI_SCAN_DIR:-}:$1/ini"; shift; exec "$@"' mwt-php-diagnostics "$diagnostics"
                 bash "$tool/EXPORTAR-ORIGEN.sh" "--workers=${params[workers]}" "--output-dir=$work/output" "--temp-dir=$work/tmp"
                 "${params[package]}.zip" "$SRC_MOODLE_CONFIG")
             ;;
@@ -420,11 +432,26 @@ registered_argv() {
             else
                 # Preparing again after the Consolidator wrote to the site would recreate its services mid-migration.
                 [[ ! -e $DST_RUNTIME_DIR/reports/destination-write.lock.json ]] || fail destination_already_written
-                engine_intact "$DST_RUNTIME_DIR" || fail engine_modified
+                engine_intact "$DST_RUNTIME_DIR" && engine_matches_tool "$DST_RUNTIME_DIR" "$DST_TOOL_TREE" || fail engine_modified
                 destination_owned || fail destination_owner_mismatch
                 # shellcheck disable=SC2016
                 REGISTERED_ARGV=("${DST_EXEC[@]}" bash -c 'cd "$1" && exec bash ./moodle-consolidation.sh preparar' consolidator-prepare "$DST_RUNTIME_DIR")
             fi
+            ;;
+        consolidator.upgrade)
+            [[ ${#params[@]} == 3 && ${params[destination]:-} =~ $SOURCE_RE && ${params[distribution]:-} =~ $SHA_RE
+                && ${params[target]:-} =~ $SHA_RE ]] || fail invalid_parameter
+            load_destination "${params[destination]}"
+            [[ $DST_TOOL_TREE == "${params[distribution]}" || $DST_TOOL_TREE == "${params[target]}" ]] || fail tool_tree_mismatch
+            destination_owned || fail destination_owner_mismatch
+            local upgrade_from upgrade_to
+            upgrade_from=$(compgen -G "$TOOLS_DIR/moodle-consolidador-*/${params[distribution]}" | head -n 1) || fail tool_not_installed
+            upgrade_to=$(compgen -G "$TOOLS_DIR/moodle-consolidador-*/${params[target]}" | head -n 1) || fail tool_not_installed
+            for upgrade_store in "$upgrade_from" "$upgrade_to"; do
+                (($(unsafe_entries "$upgrade_store") == 0)) || fail tool_unsafe
+            done
+            [[ $(tree_hash "$upgrade_from") == "${params[distribution]}" && $(tree_hash "$upgrade_to") == "${params[target]}" ]] || fail tool_hash_mismatch
+            REGISTERED_ARGV=(bash "$SELF_PATH" __consolidator-upgrade "${params[destination]}" "${params[distribution]}" "${params[target]}")
             ;;
         consolidator.run)
             [[ ${#params[@]} == 3 && ${params[destination]:-} =~ $SOURCE_RE && ${params[distribution]:-} =~ $SHA_RE
@@ -435,15 +462,14 @@ registered_argv() {
             consolidator=$(compgen -G "$TOOLS_DIR/moodle-consolidador-*/${params[distribution]}" | head -n 1) || fail tool_not_installed
             (($(unsafe_entries "$consolidator") == 0)) && [[ $(tree_hash "$consolidator") == "${params[distribution]}" ]] || fail tool_hash_mismatch
             [[ -d $DST_RUNTIME_DIR && ! -L $DST_RUNTIME_DIR && -f $DST_RUNTIME_DIR/.env ]] || fail destination_runtime_missing
-            engine_intact "$DST_RUNTIME_DIR" || fail engine_modified
+            engine_intact "$DST_RUNTIME_DIR" && engine_matches_tool "$DST_RUNTIME_DIR" "$DST_TOOL_TREE" || fail engine_modified
             destination_owned || fail destination_owner_mismatch
             # The assistant resumes from its own checkpoints; it is never run twice at once (flock inside).
             # The fuzzy identity candidates are reviewed in the platform: from rc13 on, the automatic
             # mode stops for them instead of skipping them. From 8.1.0 on it also stops for the
             # destination category map, decided in the platform before any category is written.
             # shellcheck disable=SC2016
-            REGISTERED_ARGV=("${DST_EXEC[@]}" bash -c 'cd "$1" && export CONSOLIDATION_FUZZY_REVIEW=required CONSOLIDATION_CATEGORY_MAP=required && exec bash ./moodle-consolidation.sh ejecutar-automatico "--workers=$2"' consolidator-run
-                "$DST_RUNTIME_DIR" "${params[workers]}")
+            REGISTERED_ARGV=(bash "$SELF_PATH" __consolidator-run "${params[destination]}" "${params[distribution]}" "${params[workers]}")
             ;;
         consolidator.plugins-approve)
             [[ ${#params[@]} == 2 && ${params[destination]:-} =~ $SOURCE_RE && ${params[distribution]:-} =~ $SHA_RE ]] || fail invalid_parameter
@@ -453,7 +479,7 @@ registered_argv() {
             approver=$(compgen -G "$TOOLS_DIR/moodle-consolidador-*/${params[distribution]}" | head -n 1) || fail tool_not_installed
             (($(unsafe_entries "$approver") == 0)) && [[ $(tree_hash "$approver") == "${params[distribution]}" ]] || fail tool_hash_mismatch
             [[ -d $DST_RUNTIME_DIR && ! -L $DST_RUNTIME_DIR && -f $DST_RUNTIME_DIR/.env ]] || fail destination_runtime_missing
-            engine_intact "$DST_RUNTIME_DIR" || fail engine_modified
+            engine_intact "$DST_RUNTIME_DIR" && engine_matches_tool "$DST_RUNTIME_DIR" "$DST_TOOL_TREE" || fail engine_modified
             # Plugins are approved before the first write; afterwards the sealed lock is final.
             [[ ! -e $DST_RUNTIME_DIR/reports/destination-write.lock.json ]] || fail destination_already_written
             grep -q '"status": *"READY_FOR_APPROVAL"' "$DST_RUNTIME_DIR/exports/phase2/plugin_intervention_checkpoint.json" 2>/dev/null || fail plugins_not_ready_for_approval
@@ -482,7 +508,7 @@ registered_argv() {
             sealer=$(compgen -G "$TOOLS_DIR/moodle-consolidador-*/${params[distribution]}" | head -n 1) || fail tool_not_installed
             (($(unsafe_entries "$sealer") == 0)) && [[ $(tree_hash "$sealer") == "${params[distribution]}" ]] || fail tool_hash_mismatch
             [[ -d $DST_RUNTIME_DIR && ! -L $DST_RUNTIME_DIR && -f $DST_RUNTIME_DIR/.env ]] || fail destination_runtime_missing
-            engine_intact "$DST_RUNTIME_DIR" || fail engine_modified
+            engine_intact "$DST_RUNTIME_DIR" && engine_matches_tool "$DST_RUNTIME_DIR" "$DST_TOOL_TREE" || fail engine_modified
             [[ ! -e $DST_RUNTIME_DIR/reports/destination-write.lock.json ]] || fail destination_already_written
             destination_owned || fail destination_owner_mismatch
             command -v python3 >/dev/null 2>&1 || fail python3_missing
@@ -528,23 +554,26 @@ registered_argv() {
             reviewer=$(compgen -G "$TOOLS_DIR/moodle-consolidador-*/${params[distribution]}" | head -n 1) || fail tool_not_installed
             (($(unsafe_entries "$reviewer") == 0)) && [[ $(tree_hash "$reviewer") == "${params[distribution]}" ]] || fail tool_hash_mismatch
             [[ -d $DST_RUNTIME_DIR && ! -L $DST_RUNTIME_DIR && -f $DST_RUNTIME_DIR/.env ]] || fail destination_runtime_missing
-            engine_intact "$DST_RUNTIME_DIR" || fail engine_modified
+            engine_intact "$DST_RUNTIME_DIR" && engine_matches_tool "$DST_RUNTIME_DIR" "$DST_TOOL_TREE" || fail engine_modified
             [[ ! -e $DST_RUNTIME_DIR/reports/destination-write.lock.json ]] || fail destination_already_written
             [[ -f $DST_RUNTIME_DIR/exports/identity_candidate_review.csv ]] || fail identity_review_missing
             destination_owned || fail destination_owner_mismatch
             # The same step as [I] of the interactive mode, in the assistant's container and under its lock.
             # shellcheck disable=SC2016
-            REGISTERED_ARGV=("${DST_EXEC[@]}" bash -c 'set -euo pipefail; cd "$1"
-                socket=/var/run/docker.sock
-                export ASSISTANT_PROJECT_ROOT="$1" ASSISTANT_UID="$(id -u)" ASSISTANT_GID="$(id -g)" DOCKER_SOCKET_PATH=$socket
-                export DOCKER_GID="$(stat -c %g "$socket")" COMPOSE_PROJECT_NAME=moodle-consolidation-production
-                set -a; . ./.env; set +a
-                export MOODLE_MANAGED_CONFIG_DIR="${MOODLE_MANAGED_CONFIG_DIR:-$1/managed-config}"
-                exec {lock}>reports/assistant-run.lock
-                flock -n "$lock" || { echo "ASSISTANT_RUNNING" >&2; exit 61; }
-                docker compose --project-name moodle-consolidation-production run --rm --no-deps -T assistant-runtime \
-                    pwsh -NoLogo -NoProfile -File scripts/v8-identity-review.ps1 -Mode Apply
-                echo IDENTITY_REVIEW_APPLIED' consolidator-identity-apply "$DST_RUNTIME_DIR")
+            REGISTERED_ARGV=(bash "$SELF_PATH" __identity-review-apply "${params[destination]}")
+            ;;
+        consolidator.identity-reconcile)
+            [[ ${#params[@]} == 2 && ${params[destination]:-} =~ $SOURCE_RE && ${params[distribution]:-} =~ $SHA_RE ]] || fail invalid_parameter
+            load_destination "${params[destination]}"
+            [[ $DST_TOOL_TREE == "${params[distribution]}" ]] || fail tool_tree_mismatch
+            local reviewer
+            reviewer=$(compgen -G "$TOOLS_DIR/moodle-consolidador-*/${params[distribution]}" | head -n 1) || fail tool_not_installed
+            (($(unsafe_entries "$reviewer") == 0)) && [[ $(tree_hash "$reviewer") == "${params[distribution]}" ]] || fail tool_hash_mismatch
+            [[ -d $DST_RUNTIME_DIR && ! -L $DST_RUNTIME_DIR && -f $DST_RUNTIME_DIR/.env ]] || fail destination_runtime_missing
+            engine_intact "$DST_RUNTIME_DIR" && engine_matches_tool "$DST_RUNTIME_DIR" "$DST_TOOL_TREE" || fail engine_modified
+            [[ ! -e $DST_RUNTIME_DIR/reports/destination-write.lock.json ]] || fail destination_already_written
+            destination_owned || fail destination_owner_mismatch
+            REGISTERED_ARGV=(bash "$SELF_PATH" __identity-reconcile "${params[destination]}")
             ;;
         consolidator.plugin-inspect)
             [[ ${#params[@]} == 5 && ${params[destination]:-} =~ $SOURCE_RE && ${params[distribution]:-} =~ $SHA_RE
@@ -558,7 +587,7 @@ registered_argv() {
             [[ $repository =~ ^https://(github\.com|bitbucket\.org)/[A-Za-z0-9._/-]{3,120}\.git$ && $repository != *..* ]] || fail invalid_parameter
             [[ -d $DST_RUNTIME_DIR && ! -L $DST_RUNTIME_DIR && -f $DST_RUNTIME_DIR/.env ]] || fail destination_runtime_missing
             [[ ! -e $DST_RUNTIME_DIR/reports/destination-write.lock.json ]] || fail destination_already_written
-            engine_intact "$DST_RUNTIME_DIR" || fail engine_modified
+            engine_intact "$DST_RUNTIME_DIR" && engine_matches_tool "$DST_RUNTIME_DIR" "$DST_TOOL_TREE" || fail engine_modified
             destination_owned || fail destination_owner_mismatch
             # shellcheck disable=SC2016
             REGISTERED_ARGV=("${DST_EXEC[@]}" bash -c 'set -euo pipefail; cd "$1"
@@ -582,7 +611,7 @@ registered_argv() {
             approver=$(decode_chunks "${params[approver]}") || fail invalid_parameter
             [[ $approver =~ ^[[:print:]]{3,120}$ && $approver != *\'* ]] || fail invalid_parameter
             [[ ! -e $DST_RUNTIME_DIR/reports/destination-write.lock.json ]] || fail destination_already_written
-            engine_intact "$DST_RUNTIME_DIR" || fail engine_modified
+            engine_intact "$DST_RUNTIME_DIR" && engine_matches_tool "$DST_RUNTIME_DIR" "$DST_TOOL_TREE" || fail engine_modified
             destination_owned || fail destination_owner_mismatch
             for component in ${params[components]//,/ }; do
                 [[ -f $DST_RUNTIME_DIR/exports/plugin-proposals/$component.json ]] || fail plugin_proposal_missing
@@ -792,13 +821,21 @@ cmd_status() {
     fi
     [[ -f $dir/heartbeat ]] && heartbeat=$(cat "$dir/heartbeat")
 
-    local data
-    data=$(printf '{"operation_uuid":"%s","launch":%s,"run":%s,"exit":%s,"cancel_requested":%s,"process_alive":%s,"unit":{"load_state":%s,"active_state":%s,"sub_state":%s,"main_pid":%s},"heartbeat_at":%s,"stdout_bytes":%s,"stderr_bytes":%s,"observed_at":"%s"}' \
+    # A bounded final excerpt keeps the cause available even if the platform
+    # was offline and has not caught up with a large log. It covers every tool.
+    local data failure_tail='null' exit_code=''
+    if [[ -f $dir/exit.json ]]; then
+        exit_code=$(sed -n 's/.*"exit_code":\([0-9]*\).*/\1/p' "$dir/exit.json")
+        if [[ -n $exit_code && $exit_code != 0 ]]; then
+            failure_tail="\"$({ tail -c 4096 "$dir/stdout.log" 2>/dev/null || true; printf '\n'; tail -c 4096 "$dir/stderr.log" 2>/dev/null || true; } | base64 -w0)\""
+        fi
+    fi
+    data=$(printf '{"operation_uuid":"%s","launch":%s,"run":%s,"exit":%s,"cancel_requested":%s,"process_alive":%s,"unit":{"load_state":%s,"active_state":%s,"sub_state":%s,"main_pid":%s},"heartbeat_at":%s,"stdout_bytes":%s,"stderr_bytes":%s,"observed_at":"%s","failure_tail_base64":%s}' \
         "$uuid" "$(cat "$dir/launch.json")" "$(if [[ -f $dir/run.json ]]; then cat "$dir/run.json"; else printf 'null'; fi)" \
         "$(if [[ -f $dir/exit.json ]]; then cat "$dir/exit.json"; else printf 'null'; fi)" \
         "$(bool "$([[ -f $dir/cancel.json ]] && echo 1 || echo 0)")" "$(bool "$process_alive")" \
         "$(json_or_null "$load")" "$(json_or_null "$active")" "$(json_or_null "$sub")" "$(int_or_null "$main_pid")" \
-        "$(json_or_null "$heartbeat")" "$(file_size "$dir/stdout.log")" "$(file_size "$dir/stderr.log")" "$(now_utc)")
+        "$(json_or_null "$heartbeat")" "$(file_size "$dir/stdout.log")" "$(file_size "$dir/stderr.log")" "$(now_utc)" "$failure_tail")
     respond_ok status "$data"
 }
 
@@ -983,7 +1020,7 @@ cmd_destination_list() {
 # values leave the server, not even to compare them here beyond the URL.
 cmd_destination_check() {
     (($# == 1)) || fail invalid_arguments
-    local runtime env env_present=0 env_protected=0 env_url='' env_complete=0 tool_present=0 engine_intact=0
+    local runtime env env_present=0 env_protected=0 env_url='' env_complete=0 tool_present=0 engine_intact=0 engine_matches_tool=0
     local docker_version='' compose_version='' flock_present=0 cpus='' mem_kb='' free='' target_running=0 written=0 required python_present=0
     local owned=0 docker_group=0 volumes=0 started=0 packages=0 profiles=0
     load_destination "$1"
@@ -1004,6 +1041,7 @@ cmd_destination_check() {
     fi
     compgen -G "$TOOLS_DIR/moodle-consolidador-*/$DST_TOOL_TREE" >/dev/null && tool_present=1
     engine_intact "$runtime" && engine_intact=1
+    engine_matches_tool "$runtime" "$DST_TOOL_TREE" && engine_matches_tool=1
     if command -v docker >/dev/null 2>&1; then
         docker_version=$(docker version --format '{{.Server.Version}}' 2>/dev/null || true)
         compose_version=$(docker compose version --short 2>/dev/null || true)
@@ -1022,10 +1060,10 @@ cmd_destination_check() {
     [[ -f $runtime/reports/assistant-state.json ]] && started=1
     packages=$(find "$runtime/copias" -maxdepth 1 -type f -name '*.zip' 2>/dev/null | wc -l)
     profiles=$(find "$DESTINATIONS_DIR" -maxdepth 1 -type f -name '*.conf' 2>/dev/null | wc -l)
-    respond_ok destination-check "$(printf '{"destination":"%s","public_url":%s,"env_present":%s,"env_protected":%s,"env_matches_url":%s,"env_complete":%s,"tool_tree":"%s","tool_present":%s,"engine_intact":%s,"docker_version":%s,"compose_version":%s,"flock":%s,"python3":%s,"cpus":%s,"memory_bytes":%s,"runtime_free_bytes":%s,"target_running":%s,"destination_written":%s,"run_as":"%s","run_as_docker":%s,"runtime_owned":%s,"target_volumes":%s,"assistant_started":%s,"copias_packages":%s,"server_profiles":%s}' \
+    respond_ok destination-check "$(printf '{"destination":"%s","public_url":%s,"env_present":%s,"env_protected":%s,"env_matches_url":%s,"env_complete":%s,"tool_tree":"%s","tool_present":%s,"engine_intact":%s,"engine_matches_tool":%s,"docker_version":%s,"compose_version":%s,"flock":%s,"python3":%s,"cpus":%s,"memory_bytes":%s,"runtime_free_bytes":%s,"target_running":%s,"destination_written":%s,"run_as":"%s","run_as_docker":%s,"runtime_owned":%s,"target_volumes":%s,"assistant_started":%s,"copias_packages":%s,"server_profiles":%s}' \
         "$DST_ID" "$(json_escape "$DST_PUBLIC_URL")" "$(bool "$env_present")" "$(bool "$env_protected")" \
         "$(bool "$([[ -n $env_url && $env_url == "$DST_PUBLIC_URL" ]] && echo 1 || echo 0)")" "$(bool "$env_complete")" \
-        "$DST_TOOL_TREE" "$(bool "$tool_present")" "$(bool "$engine_intact")" "$(json_or_null "$docker_version")" \
+        "$DST_TOOL_TREE" "$(bool "$tool_present")" "$(bool "$engine_intact")" "$(bool "$engine_matches_tool")" "$(json_or_null "$docker_version")" \
         "$(json_or_null "$compose_version")" "$(bool "$flock_present")" "$(bool "$python_present")" "$(int_or_null "$cpus")" \
         "$(if [[ $mem_kb =~ ^[0-9]+$ ]]; then printf '%s' $((mem_kb * 1024)); else printf 'null'; fi)" \
         "$(int_or_null "$free")" "$(bool "$target_running")" "$(bool "$written")" "$DST_RUN_AS" "$(bool "$docker_group")" "$(bool "$owned")"         "$volumes" "$(bool "$started")" "$packages" "$profiles")"
@@ -1135,12 +1173,25 @@ cmd_package_fetch_internal() {
     line=$(head -c 512 "$staging/sidecar" | head -n 1 | tr -d '\r')
     [[ $line =~ ^([0-9a-f]{64})\ [\ *]?([a-z][a-z0-9_-]{0,63}\.zip)$ && ${BASH_REMATCH[1]} == "$sha" ]] || { echo "SIDECAR_INVALID" >&2; exit 53; }
     name=${BASH_REMATCH[2]}
+    if [[ -f $DST_RUNTIME_DIR/scripts/package-cache.py ]]; then
+        local imported
+        imported=$(python3 "$DST_RUNTIME_DIR/scripts/package-cache.py" list "$DST_RUNTIME_DIR") || { echo PACKAGE_CACHE_INVALID >&2; exit 59; }
+        if printf '%s' "$imported" | python3 -c 'import json,sys; rows=json.load(sys.stdin); sys.exit(0 if any(r["sidecar_sha256"]==sys.argv[1] for r in rows) else 1)' "$sha"; then
+            size=$(printf '%s' "$imported" | python3 -c 'import json,sys; print(next(r["size"] for r in json.load(sys.stdin) if r["sidecar_sha256"]==sys.argv[1]))' "$sha")
+            write_atomic "$op_dir/work/result.json" "$(printf '{"name":"%s","sha256":"%s","size":%s,"already_present":true,"imported":true,"zip_released":true,"fetched_at":"%s"}' "$name" "$sha" "$size" "$(now_utc)")"
+            echo "FETCH_OK name=$name imported=1 already_present=1"
+            exit 0
+        fi
+    fi
     if [[ -f $copias/$name && ! -L $copias/$name ]]; then
         # Same name already there: only the very same package counts as present.
         [[ $(sha256sum "$copias/$name" | cut -c1-64) == "$sha" ]] || { echo "DESTINATION_NAME_CONFLICT" >&2; exit 54; }
         cp "$staging/sidecar" "$copias/$name.sha256.tmp" && mv -f "$copias/$name.sha256.tmp" "$copias/$name.sha256"
         [[ $(id -u) != 0 ]] || chown "$DST_RUN_AS:" "$copias/$name" "$copias/$name.sha256"
         size=$(stat -c %s "$copias/$name")
+        if [[ -f $DST_RUNTIME_DIR/stage-source-package.sh ]]; then
+            "${DST_EXEC[@]}" bash "$DST_RUNTIME_DIR/stage-source-package.sh" "$name" "$sha" || { echo PACKAGE_IMPORT_FAILED >&2; exit 60; }
+        fi
         write_atomic "$op_dir/work/result.json" "$(printf '{"name":"%s","sha256":"%s","size":%s,"already_present":true,"fetched_at":"%s"}' "$name" "$sha" "$size" "$(now_utc)")"
         echo "FETCH_OK name=$name already_present=1"
         exit 0
@@ -1149,8 +1200,10 @@ cmd_package_fetch_internal() {
     size=$(aws s3api head-object --bucket "$bucket" --key "$prefix.zip" --region "$region" --query ContentLength --output text 2>/dev/null) || size=''
     [[ $size =~ ^[0-9]+$ ]] || { echo "PACKAGE_NOT_FOUND" >&2; exit 55; }
     free=$(df -PB1 "$copias" | awk 'NR==2 {print $4}')
-    # The ZIP plus a tenth of margin; the Consolidator sizes its own extraction later.
-    ((free > size + size / 10)) || { echo "INSUFFICIENT_DISK" >&2; exit 56; }
+    # New releases immediately extract this one package; reserve ZIP + contents + margin.
+    local needed=$((size + size / 10))
+    [[ ! -f $DST_RUNTIME_DIR/stage-source-package.sh ]] || needed=$((size * 2 + size / 10))
+    ((free > needed)) || { echo "INSUFFICIENT_DISK" >&2; exit 56; }
     aws s3 cp "s3://$bucket/$prefix.zip" "$staging/$name" --region "$region" --only-show-errors \
         || { echo "PACKAGE_DOWNLOAD_FAILED" >&2; exit 57; }
     actual=$(sha256sum "$staging/$name" | cut -c1-64)
@@ -1159,7 +1212,13 @@ cmd_package_fetch_internal() {
     [[ $(id -u) != 0 ]] || chown "$DST_RUN_AS:" "$staging/$name" "$staging/sidecar"
     mv "$staging/$name" "$copias/$name"
     mv "$staging/sidecar" "$copias/$name.sha256"
-    write_atomic "$op_dir/work/result.json" "$(printf '{"name":"%s","sha256":"%s","size":%s,"already_present":false,"fetched_at":"%s"}' "$name" "$sha" "$size" "$(now_utc)")"
+    local imported=false
+    if [[ -f $DST_RUNTIME_DIR/stage-source-package.sh ]]; then
+        echo "IMPORTING_PACKAGE name=$name"
+        "${DST_EXEC[@]}" bash "$DST_RUNTIME_DIR/stage-source-package.sh" "$name" "$sha" || { echo PACKAGE_IMPORT_FAILED >&2; exit 60; }
+        imported=true
+    fi
+    write_atomic "$op_dir/work/result.json" "$(printf '{"name":"%s","sha256":"%s","size":%s,"already_present":false,"imported":%s,"zip_released":%s,"fetched_at":"%s"}' "$name" "$sha" "$size" "$imported" "$imported" "$(now_utc)")"
     echo "FETCH_OK name=$name already_present=0"
 }
 
@@ -1214,7 +1273,7 @@ cmd_destination_prepare_internal() {
     chown -R "$DST_RUN_AS:" "$runtime"
     [[ -z $managed || ! -d $managed ]] || chown -R "$DST_RUN_AS:" "$managed"
     chmod 0600 "$runtime/.env"
-    engine_intact "$runtime" || { echo "ENGINE_NOT_RESTORED" >&2; exit 84; }
+    engine_intact "$runtime" && engine_matches_tool "$runtime" "$distribution" || { echo "ENGINE_NOT_RESTORED" >&2; exit 84; }
     echo "DESTINATION_RESET_DONE"
     flock -u "$lock"
     # shellcheck disable=SC2016
@@ -1304,7 +1363,14 @@ cmd_copias_list() {
             count=$((count + 1))
         done < <(find "$copias" -maxdepth 1 -type f -name '*.zip' -print0 | LC_ALL=C sort -z)
     fi
+    if [[ -f $DST_RUNTIME_DIR/scripts/package-cache.py ]]; then
+        local cached merged
+        cached=$(python3 "$DST_RUNTIME_DIR/scripts/package-cache.py" list "$DST_RUNTIME_DIR") || fail package_cache_invalid
+        merged=$(printf '%s\n%s' "[$entries]" "$cached" | python3 -c 'import json,sys; a=json.loads(sys.stdin.readline()); b=json.load(sys.stdin); shas={r["sidecar_sha256"] for r in b}; print(json.dumps([r for r in a if r.get("sidecar_sha256") not in shas]+b,separators=(",",":")))') || fail package_cache_invalid
+        respond_ok copias-list "{\"destination\":\"$1\",\"write_locked\":$(bool "$([[ -e $DST_RUNTIME_DIR/reports/destination-write.lock.json ]] && echo 1 || echo 0)"),\"packages\":$merged}"
+    else
     respond_ok copias-list "{\"destination\":\"$1\",\"write_locked\":$(bool "$([[ -e $DST_RUNTIME_DIR/reports/destination-write.lock.json ]] && echo 1 || echo 0)"),\"packages\":[$entries]}"
+    fi
 }
 
 # Removes one package from copias/ while the destination has not been written.
@@ -1316,7 +1382,17 @@ cmd_copias_remove() {
     [[ ! -e $DST_RUNTIME_DIR/reports/destination-write.lock.json ]] || fail destination_already_written
     copias="$DST_RUNTIME_DIR/copias"
     [[ ! -L $copias && ! -L $copias/$name && ! -L $copias/$name.sha256 ]] || fail destination_profile_unsafe
-    [[ -f $copias/$name ]] || fail package_not_found
+    if [[ -f $DST_RUNTIME_DIR/scripts/package-cache.py ]]; then
+        local cached
+        cached=$(python3 "$DST_RUNTIME_DIR/scripts/package-cache.py" list "$DST_RUNTIME_DIR") || fail package_cache_invalid
+        if printf '%s' "$cached" | python3 -c 'import json,sys; sys.exit(0 if any(r["name"]==sys.argv[1] for r in json.load(sys.stdin)) else 1)' "$name"; then
+            python3 "$DST_RUNTIME_DIR/scripts/package-cache.py" remove "$DST_RUNTIME_DIR" "$name" >/dev/null || fail package_cache_invalid
+        elif [[ ! -f $copias/$name ]]; then
+            fail package_not_found
+        fi
+    else
+        [[ -f $copias/$name ]] || fail package_not_found
+    fi
     rm -f -- "$copias/$name" "$copias/$name.sha256"
     respond_ok copias-remove "{\"destination\":\"$1\",\"name\":\"$name\",\"removed\":true}"
 }
@@ -1325,16 +1401,53 @@ cmd_copias_remove() {
 # stage and status, the parallel workers' snapshot and the closing summaries.
 # They are returned as written by the Consolidator; the platform keeps only
 # whitelisted fields and never interprets console text.
+cmd_consolidator_upgrade_internal() {
+    load_destination "$1"
+    destination_owned || fail destination_owner_mismatch
+    local from_store to_store
+    from_store=$(compgen -G "$TOOLS_DIR/moodle-consolidador-*/$2" | head -n 1) || exit 84
+    to_store=$(compgen -G "$TOOLS_DIR/moodle-consolidador-*/$3" | head -n 1) || exit 84
+    [[ $(tree_hash "$from_store") == "$2" && $(tree_hash "$to_store") == "$3" ]] || exit 84
+    engine_upgrade_helper "$DST_RUNTIME_DIR" "$from_store" "$to_store" "$DESTINATIONS_DIR/$1.conf" "$2" "$3"
+}
+
+cmd_consolidator_run_internal() {
+    load_destination "$1"
+    [[ $DST_TOOL_TREE == "$2" ]] || fail tool_tree_mismatch
+    engine_intact "$DST_RUNTIME_DIR" && engine_matches_tool "$DST_RUNTIME_DIR" "$DST_TOOL_TREE" || fail engine_modified
+    destination_owned || fail destination_owner_mismatch
+    restore_runtime_helper "$DST_RUNTIME_DIR" "$2" || exit 66
+    exec "${DST_EXEC[@]}" bash -c 'cd "$1" && export CONSOLIDATION_FUZZY_REVIEW=required CONSOLIDATION_CATEGORY_MAP=required && exec bash ./moodle-consolidation.sh ejecutar-automatico "--workers=$2"' consolidator-run "$DST_RUNTIME_DIR" "$3"
+}
+
+cmd_consolidator_warnings() {
+    (($# == 2 || $# == 3)) || fail invalid_arguments
+    [[ $2 =~ ^[0-9]{1,7}$ ]] || fail invalid_arguments
+    load_destination "$1"
+    local out mode=page
+    if (($# == 3)); then
+        [[ $3 == groups || $3 == incidents || $3 == modules ]] || fail invalid_arguments
+        mode=$3-page
+    fi
+    out=$(missing_files_helper "$DST_RUNTIME_DIR" "$mode" "$2") || fail missing_files_unavailable
+    respond_ok consolidator-warnings "$out"
+}
+
 cmd_consolidator_report() {
     (($# == 1)) || fail invalid_arguments
     local runtime
     load_destination "$1"
     runtime=$DST_RUNTIME_DIR
     [[ -d $runtime && ! -L $runtime && ! -L $runtime/reports && ! -L $runtime/exports ]] || fail destination_runtime_missing
-    respond_ok consolidator-report "$(printf '{"destination":"%s","write_locked":%s,"assistant_state_base64":%s,"workers_status_base64":%s,"closure_summary_base64":%s,"site_package_summary_base64":%s,"observed_at":"%s"}' \
+    respond_ok consolidator-report "$(printf '{"destination":"%s","write_locked":%s,"assistant_state_base64":%s,"workers_status_base64":%s,"closure_summary_base64":%s,"site_package_summary_base64":%s,"restore_diagnostic_base64":%s,"missing_files_summary_base64":%s,"provisional_groups_summary_base64":%s,"course_incidents_summary_base64":%s,"source_modules_summary_base64":%s,"observed_at":"%s"}' \
         "$1" "$(bool "$([[ -e $runtime/reports/destination-write.lock.json ]] && echo 1 || echo 0)")" \
-        "$(encode_document "$runtime/reports/assistant-state.json")" "$(encode_document "$runtime/reports/fase-6-workers-status.json")" \
+        "$(json_or_null "$(missing_files_helper "$runtime" state 0 || true)")" "$(encode_document "$runtime/reports/fase-6-workers-status.json")" \
         "$(encode_document "$runtime/exports/phase7/closure_summary.json")" "$(encode_document "$runtime/exports/phase8/site_package_summary.json")" \
+        "$(encode_document "$runtime/exports/phase5/restore_diagnostic.json")" \
+        "$(json_or_null "$(missing_files_helper "$runtime" summary 0 || true)")" \
+        "$(json_or_null "$(missing_files_helper "$runtime" groups-summary 0 || true)")" \
+        "$(json_or_null "$(missing_files_helper "$runtime" incidents-summary 0 || true)")" \
+        "$(json_or_null "$(missing_files_helper "$runtime" modules-summary 0 || true)")" \
         "$(now_utc)")"
 }
 
@@ -1355,6 +1468,51 @@ decode_chunks() {
 
 # The fuzzy identity candidates the Consolidator prepared for review, a page at a
 # time and with closed fields: the administrator decides them in the platform.
+# Offline phase-3 review. Decisions never write Moodle or alter source inventories.
+cmd_identity_blockers() {
+    (($# == 3)) || fail invalid_arguments
+    [[ $2 =~ ^[0-9]{1,7}$ && $3 =~ ^(all|blocking|pending)$ ]] || fail invalid_arguments
+    load_destination "$1"
+    local out
+    out=$(identity_review_helper "$DST_RUNTIME_DIR" page "$2" "$3") || fail identity_review_invalid
+    respond_ok identity-blockers "$out"
+}
+
+cmd_identity_blockers_submit() {
+    (($# >= 2)) || fail invalid_arguments
+    local destination=$1 json out
+    shift
+    load_destination "$destination"
+    json=$(decode_chunks "$@") || fail invalid_arguments
+    out=$(identity_review_helper "$DST_RUNTIME_DIR" submit "$json") || fail identity_review_invalid
+    respond_ok identity-blockers-submit "$out"
+}
+
+cmd_identity_reconcile_internal() {
+    load_destination "$1"
+    engine_intact "$DST_RUNTIME_DIR" && engine_matches_tool "$DST_RUNTIME_DIR" "$DST_TOOL_TREE" || exit 84
+    identity_review_helper "$DST_RUNTIME_DIR" run
+}
+
+cmd_identity_review_apply_internal() {
+    load_destination "$1"
+    engine_intact "$DST_RUNTIME_DIR" && engine_matches_tool "$DST_RUNTIME_DIR" "$DST_TOOL_TREE" || exit 84
+    "${DST_EXEC[@]}" bash -c 'set -euo pipefail; cd "$1"
+        socket=/var/run/docker.sock
+        export ASSISTANT_PROJECT_ROOT="$1" ASSISTANT_UID="$(id -u)" ASSISTANT_GID="$(id -g)" DOCKER_SOCKET_PATH=$socket
+        export DOCKER_GID="$(stat -c %g "$socket")" COMPOSE_PROJECT_NAME=moodle-consolidation-production
+        set -a; . ./.env; set +a
+        export MOODLE_MANAGED_CONFIG_DIR="${MOODLE_MANAGED_CONFIG_DIR:-$1/managed-config}"
+        exec {lock}>reports/assistant-run.lock
+        flock -n "$lock" || { echo "ASSISTANT_RUNNING" >&2; exit 61; }
+        docker compose --project-name moodle-consolidation-production run --rm --no-deps -T assistant-runtime \
+            pwsh -NoLogo -NoProfile -File scripts/v8-identity-review.ps1 -Mode Apply' consolidator-identity-apply "$DST_RUNTIME_DIR"
+    if python3 -I -c 'import json,sys; p=json.load(open(sys.argv[1],encoding="utf-8-sig")); sys.exit(0 if p.get("target_email_decisions") or p.get("target_profile_decisions") else 1)' "$DST_RUNTIME_DIR/config/identity-policy.json"; then
+        identity_review_helper "$DST_RUNTIME_DIR" run
+    fi
+    echo IDENTITY_REVIEW_APPLIED
+}
+
 cmd_identity_candidates() {
     (($# == 2)) || fail invalid_arguments
     [[ $2 =~ ^[0-9]{1,5}$ ]] || fail invalid_arguments
@@ -1363,7 +1521,7 @@ cmd_identity_candidates() {
     local review="$DST_RUNTIME_DIR/exports/identity_candidate_review.csv" out
     [[ -f $review && ! -L $review ]] || fail identity_review_missing
     out=$(python3 -I - "$review" "$2" "$DST_RUNTIME_DIR/exports/phase3" <<'PY'
-import csv, glob, json, os, sys
+import csv, glob, hashlib, json, os, sys
 rows = list(csv.DictReader(open(sys.argv[1], encoding="utf-8-sig", newline="")))
 offset = int(sys.argv[2])
 cut = lambda value, size=120: (value or "")[:size]
@@ -1398,7 +1556,7 @@ page = [{"group": cut(row.get("candidate_group"), 80), "type": cut(row.get("cand
     "email_similarity": cut(row.get("email_similarity"), 12), "identifier_match": cut(row.get("institutional_identifier_match"), 12),
     "evidence": cut(row.get("other_evidence"), 200), "a": side(row, "a"), "b": side(row, "b"),
     "resolution": cut(row.get("resolution"), 20)} for row in page_rows]
-print(json.dumps({"total": len(rows), "offset": offset, "candidates": page}, ensure_ascii=False, separators=(",", ":")))
+print(json.dumps({"total": len(rows), "offset": offset, "review_sha256": hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest(), "candidates": page}, ensure_ascii=False, separators=(",", ":")))
 PY
 ) || fail identity_review_invalid
     respond_ok identity-candidates "$out"
@@ -1415,9 +1573,11 @@ cmd_identity_review_submit() {
     [[ ! -e $DST_RUNTIME_DIR/reports/destination-write.lock.json ]] || fail destination_already_written
     review="$DST_RUNTIME_DIR/exports/identity_candidate_review.csv"
     [[ -f $review && ! -L $review ]] || fail identity_review_missing
+    exec {review_lock}>"$DST_RUNTIME_DIR/reports/assistant-run.lock"
+    flock -n "$review_lock" || fail assistant_running
     json=$(decode_chunks "$@") || fail invalid_arguments
     out=$(python3 -I - "$review" "$json" <<'PY'
-import csv, json, os, re, sys
+import csv, hashlib, json, os, re, sys
 path, answers = sys.argv[1], json.loads(sys.argv[2])
 with open(path, encoding="utf-8-sig", newline="") as handle:
     reader = csv.DictReader(handle)
@@ -1425,7 +1585,17 @@ with open(path, encoding="utf-8-sig", newline="") as handle:
 meta = {key: str(answers.get(key) or "")[:200] for key in ("operator", "decision_timestamp_utc", "evidence_reference")}
 if not all(meta.values()) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", meta["decision_timestamp_utc"]):
     sys.exit(2)
-decisions = {str(d.get("group")): d for d in answers.get("decisions", []) if isinstance(d, dict)}
+if answers.get("mode") == "IGNORE_ALL":
+    reason = str(answers.get("justification") or "")
+    if not 3 <= len(reason.strip()) <= 500:
+        sys.exit(4)
+    if answers.get("review_sha256") != hashlib.sha256(open(path, "rb").read()).hexdigest():
+        if all(row.get("resolution") == "IGNORE" and row.get("justification") == reason and all(row.get(k) == v for k, v in meta.items()) for row in rows):
+            print(len(rows)); sys.exit(0)
+        sys.exit(5)
+    decisions = {row["candidate_group"]: {"resolution": "IGNORE", "justification": reason} for row in rows}
+else:
+    decisions = {str(d.get("group")): d for d in answers.get("decisions", []) if isinstance(d, dict)}
 if set(decisions) != {row["candidate_group"] for row in rows}:
     sys.exit(3)
 for row in rows:
@@ -1743,12 +1913,89 @@ encode_document() {
     fi
 }
 
+# A recovery reference must identify a stopped export of the same source,
+# package and verified tool. No caller-supplied filesystem path is accepted.
+collector_recovery_check() {
+    local uuid=$1 source=$2 package=$3 distribution=$4 dir="$OPS_DIR/$1" launch
+    [[ $uuid =~ $UUID_RE && -d $dir && ! -L $dir ]] || fail invalid_resume_operation
+    launch="$dir/launch.json"
+    [[ -f $launch && ! -L $launch && -f $dir/exit.json && ! -L $dir/exit.json && ! -f $dir/cleanup.json ]] || fail resume_not_available
+    [[ $(sed -n 's/.*"command_key":"\([^"]*\)".*/\1/p' "$launch") == collector.742
+        && $(sed -n 's/.*"source":"\([a-z0-9-]*\)".*/\1/p' "$launch") == "$source"
+        && $(sed -n 's/.*"package":"\([a-z0-9_-]*\)".*/\1/p' "$launch") == "$package"
+        && $(sed -n 's/.*"distribution":"\([0-9a-f]*\)".*/\1/p' "$launch") == "$distribution" ]] || fail resume_source_mismatch
+    local launcher load='' active='' sub='' main_pid='' run_pid=''
+    launcher=$(sed -n 's/.*"launcher":"\([a-z]*\)".*/\1/p' "$launch")
+    if [[ $launcher == systemd ]]; then
+        read -r load active sub main_pid < <(unit_state "mwt-op-${uuid}" || printf '\n') || true
+        [[ $active != active && $active != activating && $active != deactivating ]] || fail operation_active
+    elif [[ -f $dir/run.json ]]; then
+        run_pid=$(sed -n 's/.*"pid":\([0-9]*\).*/\1/p' "$dir/run.json")
+        [[ -z $run_pid ]] || ! kill -0 "$run_pid" 2>/dev/null || fail operation_active
+    fi
+}
+
+# The handoff is one rename on the same filesystem, preserving checkpoint
+# metadata without duplicating hundreds of GiB. Each attempt keeps its own
+# launch, stdout, stderr and exit evidence outside the transferred work tree.
+cmd_collector_execute() {
+    local uuid=$1 previous=$2 run_as=$3 package=$4 dir="$OPS_DIR/$1" work="$OPS_DIR/$1/work" old
+    shift 4
+    [[ $uuid =~ $UUID_RE && $run_as =~ $USER_RE && $package =~ ^[a-z][a-z0-9_-]{0,63}$ && -d $dir && ! -L $dir ]] || exit 40
+    exec 8>"$dir/collector.lock"
+    flock -n 8 || exit 75
+    chmod 0711 "$dir"
+    if [[ $previous != none ]]; then
+        [[ $previous =~ $UUID_RE && $previous != "$uuid" ]] || exit 40
+        old="$OPS_DIR/$previous"
+        exec 9>"$old/collector.lock"
+        flock -n 9 || exit 75
+        [[ -f $old/exit.json && ! -f $old/cleanup.json && ! -L $old
+            && -d $old/work && ! -L $old/work && ! -L $old/work/output
+            && -d $old/work/output/.moodle-collector-work-$package
+            && ! -L $old/work/output/.moodle-collector-work-$package
+            && -f $old/work/output/.moodle-collector-work-$package/run-manifest.json
+            && ! -L $old/work/output/.moodle-collector-work-$package/run-manifest.json
+            && ! -e $work && ! -L $work ]] || exit 41
+        [[ $(stat -c %d "$old/work") == "$(stat -c %d "$dir")" ]] || exit 42
+        mv -T -- "$old/work" "$work"
+        write_atomic "$dir/recovery.json" "$(printf '{"previous_operation":"%s","recovered_at":"%s"}' "$previous" "$(now_utc)")"
+        write_atomic "$old/recovered-by.json" "$(printf '{"operation_uuid":"%s","recovered_at":"%s"}' "$uuid" "$(now_utc)")"
+    fi
+    [[ ! -L $work && ! -L $work/output && ! -L $work/tmp ]] || exit 43
+    install -d -o "$run_as" -g "$run_as" -m 0700 "$work" "$work/output" "$work/tmp"
+    # Moodle may disable error reporting. Capture fatal errors independently,
+    # including child PHP processes, without changing the server's PHP settings.
+    local diagnostics="$dir/diagnostics"
+    [[ ! -L $diagnostics && ! -L $diagnostics/ini ]] || exit 43
+    install -d -m 0755 "$diagnostics" "$diagnostics/ini"
+    cat >"$diagnostics/fatal.php" <<'MWT_PHP_FATAL'
+<?php
+$mwtFatalReserve = str_repeat('x', 65536);
+register_shutdown_function(static function () use (&$mwtFatalReserve): void {
+    $mwtFatalReserve = null;
+    $error = error_get_last();
+    if ($error === null || !in_array($error['type'], [E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR, E_RECOVERABLE_ERROR], true)) {
+        return;
+    }
+    fwrite(STDERR, 'MWT_PHP_FATAL '.json_encode([
+        'message' => substr($error['message'], 0, 2000),
+        'file' => $error['file'], 'line' => $error['line'],
+        'memory_limit' => ini_get('memory_limit'),
+    ], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE).PHP_EOL);
+});
+MWT_PHP_FATAL
+    printf 'auto_prepend_file="%s/fatal.php"\n' "$diagnostics" >"$diagnostics/ini/99-mwt-diagnostics.ini"
+    chmod 0644 "$diagnostics/fatal.php" "$diagnostics/ini/99-mwt-diagnostics.ini"
+    exec "$@"
+}
+
 # Structured Collector state for one collector.742 operation: the raw status and
 # progress documents plus the output listing and the SHA-256 sidecar line. The
 # platform keeps only whitelisted fields; console text is never interpreted.
 cmd_collector_report() {
     (($# == 1)) || fail invalid_arguments
-    local dir package output sidecar_line='' outputs='' sep='' name size count=0
+    local dir package output sidecar_line='' outputs='' sep='' name size count=0 resume=0
     require_operation "$1"
     dir=$OP_DIR
     [[ -f $dir/launch.json ]] || fail operation_not_found 4
@@ -1756,6 +2003,10 @@ cmd_collector_report() {
     package=$(sed -n 's/.*"package":"\([a-z][a-z0-9_-]*\)".*/\1/p' "$dir/launch.json")
     [[ -n $package ]] || fail launch_evidence_invalid
     output="$dir/work/output"
+    if [[ ! -f $dir/cleanup.json && ! -L $dir/work && ! -L $output
+        && ! -L $output/.moodle-collector-work-$package
+        && -f $output/.moodle-collector-work-$package/run-manifest.json
+        && ! -L $output/.moodle-collector-work-$package/run-manifest.json ]]; then resume=1; fi
     if [[ -d $output && ! -L $output ]]; then
         while IFS=$'\t' read -r name size; do
             [[ $name =~ ^[A-Za-z0-9._-]{1,128}$ && $size =~ ^[0-9]+$ ]] || continue
@@ -1769,10 +2020,10 @@ cmd_collector_report() {
             [[ $sidecar_line =~ ^[0-9a-f]{64}\ \ [a-z][a-z0-9_-]*\.zip$ ]] || sidecar_line=''
         fi
     fi
-    respond_ok collector-report "$(printf '{"operation_uuid":"%s","package":"%s","status_base64":%s,"progress_base64":%s,"outputs":[%s],"sidecar":%s,"observed_at":"%s"}' \
+    respond_ok collector-report "$(printf '{"operation_uuid":"%s","package":"%s","status_base64":%s,"progress_base64":%s,"outputs":[%s],"sidecar":%s,"resume_available":%s,"observed_at":"%s"}' \
         "$1" "$package" "$(encode_document "$output/$package.status.json")" \
         "$(encode_document "$output/.moodle-collector-work-$package/export-progress.json")" \
-        "$outputs" "$(json_or_null "$sidecar_line")" "$(now_utc)")"
+        "$outputs" "$(json_or_null "$sidecar_line")" "$(bool "$resume")" "$(now_utc)")"
 }
 
 # Frees the disk a finished operation used on the server. Only the heavy
@@ -1802,6 +2053,7 @@ cmd_cleanup() {
     key=$(sed -n 's/.*"command_key":"\([^"]*\)".*/\1/p' "$dir/launch.json")
     case $key in
         collector.742)
+            grep -q '"exit_code":0,' "$dir/exit.json" || fail collector_work_retained
             package=$(sed -n 's/.*"package":"\([a-z][a-z0-9_-]*\)".*/\1/p' "$dir/launch.json")
             [[ -n $package ]] || fail launch_evidence_invalid
             targets=("$dir/work/tmp" "$dir/work/output/$package.zip" "$dir/work/output/.moodle-collector-work-$package")
@@ -2291,6 +2543,30 @@ cmd_s3_upload_probe() {
         "$bucket" "$region" "$key" "$sha" "$size" "$mode" "$read_back")"
 }
 
+# BEGIN GENERATED IDENTITY REVIEW
+identity_review_helper() {
+    printf '%s' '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' | base64 -d | gzip -dc | python3 -I - "$@"
+}
+# END GENERATED IDENTITY REVIEW
+
+# BEGIN GENERATED RESTORE RUNTIME
+restore_runtime_helper() {
+    printf '%s' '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' | base64 -d | gzip -dc | python3 -I - "$@"
+}
+# END GENERATED RESTORE RUNTIME
+
+# BEGIN GENERATED ENGINE UPGRADE
+engine_upgrade_helper() {
+    printf '%s' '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' | base64 -d | gzip -dc | python3 -I - "$@"
+}
+# END GENERATED ENGINE UPGRADE
+
+# BEGIN GENERATED MISSING FILES
+missing_files_helper() {
+    printf '%s' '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' | base64 -d | gzip -dc | python3 -I - "$@"
+}
+# END GENERATED MISSING FILES
+
 COMMAND=${1:-}
 shift || true
 case $COMMAND in
@@ -2309,8 +2585,11 @@ case $COMMAND in
     fetch-report) cmd_fetch_report "$@" ;;
     copias-list) cmd_copias_list "$@" ;;
     copias-remove) cmd_copias_remove "$@" ;;
+    consolidator-warnings) cmd_consolidator_warnings "$@" ;;
     consolidator-report) cmd_consolidator_report "$@" ;;
     consolidator-intervention) cmd_consolidator_intervention "$@" ;;
+    identity-blockers) cmd_identity_blockers "$@" ;;
+    identity-blockers-submit) cmd_identity_blockers_submit "$@" ;;
     identity-candidates) cmd_identity_candidates "$@" ;;
     identity-review-submit) cmd_identity_review_submit "$@" ;;
     theme-options) cmd_theme_options "$@" ;;
@@ -2332,6 +2611,11 @@ case $COMMAND in
     __package-fetch) (($# == 7)) || exit 50; cmd_package_fetch_internal "$@" ;;
     __site-upload) (($# == 7)) || exit 70; cmd_site_upload_internal "$@" ;;
     __destination-prepare) (($# == 3)) || exit 80; cmd_destination_prepare_internal "$@" ;;
+    __identity-review-apply) (($# == 1)) || exit 65; cmd_identity_review_apply_internal "$1" ;;
+    __identity-reconcile) (($# == 1)) || exit 65; cmd_identity_reconcile_internal "$1" ;;
+    __consolidator-upgrade) (($# == 3)) || exit 65; cmd_consolidator_upgrade_internal "$@" ;;
+    __consolidator-run) (($# == 3)) || exit 65; cmd_consolidator_run_internal "$@" ;;
     __run) (($# == 1)) || exit 3; cmd_run "$1" ;;
+    __collector-execute) (($# >= 5)) || exit 40; cmd_collector_execute "$@" ;;
     *) fail unknown_subcommand ;;
 esac

@@ -22,8 +22,8 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
 /**
- * An export from zero, preserving the failed attempt and its evidence. It
- * serves both collector modes: the laboratory runner and a remote source.
+ * Starts another attempt with its own evidence. Remote exports reuse the previous
+ * workspace when available; the laboratory runner still starts from zero.
  */
 final class RetryCollectorExecution
 {
@@ -64,7 +64,7 @@ final class RetryCollectorExecution
                 || ! in_array($project->status, [ProjectStatus::FAILED, ProjectStatus::CANCELLED], true)
                 || (int) $project->executions()->max('attempt') !== $locked->attempt
                 || $locked->remoteOperations()->where('communication_state', '!=', 'TERMINATED')->exists()) {
-                throw ValidationException::withMessages(['execution' => 'Se requiere el último intento terminado y aceptar una nueva exportación desde cero.']);
+                throw ValidationException::withMessages(['execution' => 'Se requiere el último intento terminado y aceptar el nuevo intento de recolección.']);
             }
             $configuration = $project->configuration()->lockForUpdate()->firstOrFail();
             if ($configuration->version !== $configurationVersion) {
@@ -91,7 +91,7 @@ final class RetryCollectorExecution
             $command = $execution->commands()->create(['step_key' => '__execution__', 'attempt' => 1, 'command_type' => 'START',
                 'idempotency_scope' => $scope, 'idempotency_key' => $key, 'payload_hash' => $hash,
                 'payload' => [...$payload, 'adapter' => $adapterKey,
-                    'configuration_hash' => $fingerprint, 'fresh_export' => true], 'created_by' => $actor->id]);
+                    'configuration_hash' => $fingerprint, 'fresh_export' => ! $remote, 'reuse_completed_courses' => $remote], 'created_by' => $actor->id]);
             AuditLog::query()->create(['actor_id' => $actor->id, 'project_id' => $project->id, 'execution_id' => $execution->id,
                 'action' => 'COLLECTOR_FRESH_EXPORT_APPROVED', 'payload' => [...$payload, 'configuration_hash' => $fingerprint,
                     'preflight' => $checks, 'command_id' => $command->id]]);

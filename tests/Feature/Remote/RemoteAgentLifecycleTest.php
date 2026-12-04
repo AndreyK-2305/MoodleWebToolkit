@@ -17,6 +17,18 @@ use Tests\TestCase;
  */
 class RemoteAgentLifecycleTest extends TestCase
 {
+    public function test_identity_review_subcommands_are_callable_before_any_consolidation_run(): void
+    {
+        $this->assertTrue(app(RemoteAgentInstaller::class)->install($this->target())->ok);
+        config(['toolkit.remote.agent_destinations_dir' => $this->root.'/missing-profiles']);
+        foreach (['identity-blockers' => ['missing-review-profile', '0', 'blocking'],
+            'identity-blockers-submit' => ['missing-review-profile', 'e30']] as $command => $arguments) {
+            $response = $this->agent()->call($this->target(), $command, $arguments);
+            $this->assertFalse($response->ok);
+            $this->assertSame('destination_not_found', $response->errorCode);
+        }
+    }
+
     private string $root;
 
     /** @var list<string> */
@@ -215,6 +227,99 @@ class RemoteAgentLifecycleTest extends TestCase
             ['id' => 'pregrado', 'valid' => true, 'runtime' => 'native', 'run_as' => 'www-data', 'error_code' => null],
         ], $list->data['sources']);
         $this->assertStringNotContainsString('/var/www/secreto', $list->transport->stdout);
+    }
+
+    public function test_failed_collector_checkpoints_survive_and_only_incomplete_courses_are_recreated(): void
+    {
+        $parameters = $this->recoveryCollector();
+        $previous = $this->launch('collector.742', $parameters);
+        $first = $this->waitForStatus($previous, fn (array $data): bool => $data['exit'] !== null && ! $data['process_alive']);
+        $this->assertSame(1, $first['exit']['exit_code']);
+        $old = $this->root.'/state/ops/'.$previous;
+        $report = $this->agent()->call($this->target(), 'collector-report', [$previous]);
+        $this->assertTrue($report->data['resume_available']);
+        $this->assertSame('collector_work_retained', $this->agent()->call($this->target(), 'cleanup', [$previous])->errorCode);
+
+        $backups = glob($old.'/work/output/.moodle-collector-work-pkg/cursos/*.mbz');
+        $this->assertIsArray($backups);
+        $this->assertCount(2, $backups);
+        $valid = $backups[0];
+        $damaged = $backups[1];
+        $inode = fileinode($valid);
+        file_put_contents($damaged, 'incomplete-copy', FILE_APPEND);
+        file_put_contents($this->root.'/allow-complete', 'yes');
+
+        $retry = $this->launch('collector.742', [...$parameters, 'resume='.$previous]);
+        $last = $this->waitForStatus($retry, fn (array $data): bool => $data['exit'] !== null && ! $data['process_alive']);
+        $this->assertSame(0, $last['exit']['exit_code'], (string) file_get_contents($this->root.'/state/ops/'.$retry.'/stdout.log'));
+        $report = $this->agent()->call($this->target(), 'collector-report', [$retry]);
+        $progress = json_decode(base64_decode($report->data['progress_base64']), true, flags: JSON_THROW_ON_ERROR);
+        $this->assertSame([3, 1, 2], [$progress['completed_courses'], $progress['reused_courses'], $progress['created_courses']]);
+        $new = $this->root.'/state/ops/'.$retry;
+        $this->assertSame($inode, fileinode(str_replace($old, $new, $valid)), 'A valid MBZ must be moved without being copied or recreated.');
+        $this->assertStringNotContainsString('incomplete-copy', (string) file_get_contents(str_replace($old, $new, $damaged)));
+        $this->assertFileExists($old.'/stdout.log');
+        $this->assertDirectoryDoesNotExist($old.'/work');
+        $this->assertFileExists($new.'/recovery.json');
+        $again = $this->agent()->call($this->target(), 'launch', [$retry, 'collector.742', ...$parameters, 'resume='.$previous]);
+        $this->assertTrue($again->ok);
+        $this->assertFalse($again->data['created']);
+    }
+
+    public function test_recovery_rejects_another_package_and_never_touches_locked_backups(): void
+    {
+        $parameters = $this->recoveryCollector();
+        $previous = $this->launch('collector.742', $parameters);
+        $this->waitForStatus($previous, fn (array $data): bool => $data['exit'] !== null && ! $data['process_alive']);
+        $foreign = str_replace('package=pkg', 'package=other', $parameters);
+        $response = $this->agent()->call($this->target(), 'launch', [Str::uuid()->toString(), 'collector.742', ...$foreign, 'resume='.$previous]);
+        $this->assertSame('resume_source_mismatch', $response->errorCode);
+
+        $handle = fopen($this->root.'/state/ops/'.$previous.'/collector.lock', 'c');
+        $this->assertIsResource($handle);
+        $this->assertTrue(flock($handle, LOCK_EX | LOCK_NB));
+        try {
+            $retry = $this->launch('collector.742', [...$parameters, 'resume='.$previous]);
+            $last = $this->waitForStatus($retry, fn (array $data): bool => $data['exit'] !== null && ! $data['process_alive']);
+            $this->assertSame(75, $last['exit']['exit_code']);
+            $this->assertDirectoryExists($this->root.'/state/ops/'.$previous.'/work/output/.moodle-collector-work-pkg');
+        } finally {
+            flock($handle, LOCK_UN);
+            fclose($handle);
+        }
+    }
+
+    public function test_hidden_php_memory_errors_are_captured_from_the_actual_collector_process(): void
+    {
+        $parameters = $this->recoveryCollector();
+        file_put_contents($this->root.'/fail-memory', 'yes');
+        $uuid = $this->launch('collector.742', $parameters);
+        $finished = $this->waitForStatus($uuid, fn (array $data): bool => $data['exit'] !== null && ! $data['process_alive']);
+        $this->assertSame(255, $finished['exit']['exit_code']);
+        $stderr = file_get_contents($this->root.'/state/ops/'.$uuid.'/stderr.log');
+        $this->assertStringContainsString('MWT_PHP_FATAL', $stderr);
+        $this->assertStringContainsString('Allowed memory size of 33554432 bytes exhausted', $stderr);
+        $this->assertStringContainsString('Allowed memory size of 33554432 bytes exhausted', base64_decode($finished['failure_tail_base64']));
+    }
+
+    /** @return list<string> */
+    private function recoveryCollector(): array
+    {
+        config(['toolkit.remote.agent_tools_dir' => $this->root.'/tools', 'toolkit.remote.agent_sources_dir' => $this->root.'/sources']);
+        app(RemoteAgentInstaller::class)->install($this->target());
+        $wrapper = "#!/usr/bin/env bash\nexec php ".escapeshellarg(base_path('tests/Fixtures/remote-collector-export.php')).' "$@"'."\n";
+        $sha = hash('sha256', "EXPORTAR-ORIGEN.sh\0".hash('sha256', $wrapper));
+        $tool = $this->root.'/tools/moodle-recolector-7.4.2-linux-tree/'.$sha;
+        mkdir($tool, 0700, true);
+        file_put_contents($tool.'/EXPORTAR-ORIGEN.sh', $wrapper);
+        mkdir($this->root.'/sources', 0700);
+        file_put_contents($this->root.'/config.php', '<?php');
+        $account = posix_getpwuid(posix_geteuid());
+        $this->assertIsArray($account);
+        $user = $account['name'];
+        file_put_contents($this->root.'/sources/lab-src.conf', "MOODLE_CONFIG={$this->root}/config.php\nRUNTIME=native\nRUN_AS=$user\n");
+
+        return ['distribution='.$sha, 'source=lab-src', 'package=pkg', 'workers=2'];
     }
 
     /** A finished collector.742 operation as the agent leaves it on disk. */

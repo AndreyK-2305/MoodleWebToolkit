@@ -1,5 +1,33 @@
 # Etapa E — Consolidación remota en el servidor de destino
 
+## Versión 8.3.0: uso acotado de almacenamiento (2026-11-23)
+
+La distribución 8.3.0 deriva de 8.2.0 en un directorio nuevo; conserva intacta la
+versión anterior. El agente 1.20 importa cada paquete inmediatamente después de
+descargarlo y comprobar su SHA-256. La extracción calcula los hashes de los MBZ
+durante la escritura y publica el directorio y su recibo mediante un renombrado
+atómico. Solo entonces libera el ZIP y su sidecar locales. S3 permanece intacto.
+El listado y el preflight reconocen los paquetes importados mediante sus recibos,
+su manifiesto y las identidades, tamaños y fechas de los archivos. Una alteración
+invalida el recibo. Los MBZ se conservan para las restauraciones y los reintentos.
+Las transferencias automáticas ordenan los paquetes de mayor a menor tamaño.
+
+La copia integral escribe los flujos de base de datos, código y moodledata
+directamente en entradas ZIP64. Conserva los nombres, manifiesto y checksums del
+contrato de respaldo, sin materializar archivos tar.gz adicionales. Un productor
+fallido no publica un paquete sellado; el modo de mantenimiento se restaura en
+la salida normal y excepcional. Se verifican los hashes internos antes del sello
+y el SHA-256 exterior antes de registrar o subir el paquete.
+
+Para Z_i de tamaño parecido al contenido extraído, el pico de importación es
+max(suma de contenidos ya importados + 2 × Z_i), más el sistema y el margen.
+El pico de respaldo es aproximadamente MBZ conservados + sitio restaurado + ZIP
+integral + sistema. La instrumentación del experimento vive en
+`docs/reportes/consolidacion-2026-11-23`; distingue estimaciones de medidas y no
+descarga paquetes al equipo local. Las pruebas de lectura/escritura de S3
+conservan sus objetos por defecto; eliminarlos requiere activar expresamente
+`TOOL_REMOTE_DELETE_STORAGE_PROBES`.
+
 Base: `main` en `4d96b1f`. Continúa la [Etapa D](ETAPA-D-RECOLECCION-REMOTA.md): una
 Ejecución COLLECT ya deja varios paquetes sellados y verificados en S3. Esta etapa lleva esos
 paquetes al servidor de destino y ejecuta allí el Consolidador V8 como una Ejecución
@@ -373,3 +401,61 @@ y `posgrado` de la Recolección D3.
   `READY_FOR_APPROVAL`, y el asistente solo ejecuta `v8-plugin-resolver -Mode Seal` desde ese
   estado. El lock queda en `ARTIFACTS_VERIFIED_PENDING_STAGING` y la etapa 03 espera
   indefinidamente. Se resolvió ejecutando una vez `-Mode Seal` en el contenedor del asistente.
+
+### Revisión de datos de cuentas (agente 1.24.0)
+
+Las pausas en `04-identidades` y `05-plan-usuarios` se resuelven en la plataforma mediante una revisión paginada. Las intervenciones antiguas ofrecen «Abrir revisión de cuentas», que convierte la pausa en una revisión tipada y auditada sin iniciar otra ejecución. La aprobación comprueba permisos de control, pertenencia al proyecto, versión del conflicto, una huella del inventario y consentimiento explícito; el destino valida nuevamente la decisión bajo el bloqueo del asistente.
+
+Conservar todas no añade fusiones ni exclusiones. Las correcciones técnicas de correos inválidos y nombres vacíos requieren casillas de aprobación separadas. Las direcciones no entregables y etiquetas pendientes se muestran de forma persistente durante la ejecución para su revisión manual posterior. Los datos originales, los paquetes y S3 se conservan. No se admiten etiquetas para sustituir nombres reales, ni correos técnicos para identidades OAuth operativas o grupos fusionados.
+
+La operación duradera `consolidator.identity-reconcile` usa el conciliador 8.3.3 compatible con el contrato de 8.3.2 y registra `php_memory_limit` y su versión efectiva. En `.env` se configura `CONSOLIDATION_PHP_MEMORY_LIMIT=2G` (por ejemplo `4G` si los recursos lo permiten). El límite se aplica al proceso PHP real con `-d`; no se toma del PHP del contenedor del asistente. La ejecución se reanuda después de validar los nuevos resultados, conservando sus checkpoints.
+
+Las posibles coincidencias numerosas se consultan en páginas de 20 grupos. La acción global «Conservar todas sin unir y continuar» exige motivo, confirmación de que incluye todas las páginas y la huella actual del CSV. La plataforma audita el recuento y el destino escribe todos los grupos como `IGNORE`, valida el archivo con el mecanismo nativo y conserva las correcciones técnicas aprobadas. Una petición con huella obsoleta se rechaza sin escribir. La edición individual de fusiones se mantiene para revisiones completas de hasta 200 grupos; la vista paginada grande ofrece consulta y conservación global.
+
+Para las mediciones se distinguen el envío local, el arranque remoto y la salida del proceso. Un intervalo entre el envío y el arranque no representa tiempo de cálculo de EC2. Los registros `launch.json`, `run.json` y `exit.json` del agente permiten contrastarlo con los contadores de tiempo monotónico del monitor.
+
+### Diagnóstico y recuperación de restauraciones
+
+#### Archivos ausentes y bibliotecas compartidas (motor 8.3.4, agente 1.27.0)
+
+Una referencia válida de `files.xml` cuyo archivo físico no esté en el MBZ se omite únicamente en la copia de trabajo de ese curso. Se conserva su identificador, nombre, componente, área, huella y motivo como advertencia. Los metadatos inválidos y los archivos de respaldo ilegibles siguen siendo errores. El ZIP y el MBZ originales no se modifican.
+
+La ejecución ofrece «Ver archivos ausentes», con consulta paginada de sólo lectura. «Omitido» requiere un checkpoint aplicado que coincida con las huellas del respaldo y del plan; una referencia detectada en un curso todavía no aplicado se muestra como «Pendiente». No se confunde una autorización con una restauración completada.
+
+Cuando una entrega grupal refiere un grupo cuyos datos e integrantes no están en el respaldo, el motor crea un grupo provisional con nombre e identificador técnicos. No inventa integrantes ni elimina las entregas. El XML original y los MBZ permanecen intactos; la transformación se aplica a la extracción derivada. Antes de marcar el curso como aplicado, comprueba cada registro de entrega, sus adjuntos disponibles y que los grupos recuperados no tengan miembros. El comprobante queda enlazado por SHA-256 al checkpoint y se vuelve a comprobar al reanudar y cerrar.
+
+«Ver grupos provisionales» muestra el curso y grupo de origen, el grupo del destino, los registros asociados y la necesidad de revisar manualmente sus integrantes al terminar. «Creado» requiere un checkpoint y un comprobante de recuperación coincidentes. Los grupos solamente propuestos se muestran como pendientes de aplicar.
+
+«Ver motivos de los cursos pendientes» permite consultar las causas durante la ejecución o en una pausa: memoria de PHP, almacenamiento, archivos ausentes, bibliotecas compartidas o diferencias de compatibilidad e inventario. La consulta es paginada y de sólo lectura; no dispara reintentos. El agente clasifica los mensajes en el servidor y devuelve códigos y campos técnicos cerrados, sin copiar SQL, contenido académico ni credenciales. Un curso completado con un checkpoint coincidente deja de aparecer entre los pendientes.
+
+Desde 8.3.4, `CONSOLIDATION_PHP_MEMORY_LIMIT` también se aplica explícitamente al PHP de cada worker de restauración. Un límite de `4G` se debe dimensionar junto con el número de workers y la RAM de EC2. No se desactiva la protección de memoria de PHP. Los checkpoints nuevos registran el límite, el pico de memoria asignada por PHP y las esperas por los bloqueos de usuarios históricos y bibliotecas HVP, para distinguir trabajo efectivo de esperas.
+
+Al reanudar, un curso aplicado conserva exactamente su plan sellado del analizador anterior. Un cambio en sus entradas o en su huella exige revisión; el nuevo analizador sólo recalcula los cursos pendientes. Las advertencias se mantienen también cuando se reutiliza un curso.
+
+Las restauraciones que contienen `mod_hvp` usan un bloqueo Moodle compartido durante la escritura de bibliotecas y su eventual reversión, porque esos archivos pertenecen al contexto del sistema. La preparación y los cursos sin ese módulo siguen en paralelo. Se registra el tiempo de espera y el diagnóstico conserva el código y un detalle acotado de la excepción subyacente. El bloqueo evita la carrera inferida en la prueba; la causa SQL exacta del incidente antiguo no se puede acreditar porque no se había conservado ese detalle.
+
+La actualización de una ejecución activa se ofrece cuando el lote está pausado y todas sus operaciones y trabajadores han terminado. Se archivan los archivos del motor anterior y se verifican las huellas de los checkpoints, decisiones y manifiestos. El vínculo original de la ejecución permanece inmutable; cada actualización verificada añade una entrada a su historial efectivo. No se permite actualizar el motor mientras restaura cursos.
+
+El agente 1.25.0 devuelve el diagnóstico estructurado del piloto cuando la fase 09 se bloquea. La plataforma conserva sólo la causa, la ubicación técnica, el resultado de la limpieza y si el reintento es seguro. «Ver motivo del fallo» permite actualizar esa evidencia desde el servidor sin avanzar la ejecución. Una limpieza incompleta se indica expresamente; no se presenta como una reversión confirmada.
+
+El candidato 8.3.3 registra las dependencias oficiales de backup que necesitan algunos hooks de temas, como el elemento auxiliar de Degrade que hereda de `backup_nested_element`. También conserva el inventario anterior al intento si queda un curso residual, para que la recuperación nativa lo identifique.
+
+Para una ejecución inmutable 8.3.2, el agente mantiene una compatibilidad acotada al SHA-256 de esa distribución. Registra el mismo bootstrap CLI en el contenedor asociado al `/exports` exacto del perfil; rechaza una configuración `auto_prepend_file` ajena. Ante el fallo exacto de la clase y una limpieza incompleta, comprueba el plan, la evidencia del intento y que no haya actividades, matrículas ni calificaciones de personas en el residual. Archiva el estado original y prepara su referencia al inventario anterior. El ayudante no elimina cursos ni modifica el motor o plugins; la siguiente continuación desde la interfaz deja que el asistente original revalide y ejecute su recuperación mediante las API de Moodle. Cualquier evidencia incompatible requiere revisión manual.
+# Comprobación de la copia integral (8.3.7)
+
+En la pantalla de ejecución, «Comprobación de la copia de seguridad» permite
+elegir **Básica** o **Exhaustiva** antes de generar la copia. La selección queda
+auditada y vinculada a la configuración del destino.
+
+- **Básica:** comprueba los nombres, tamaños y estructura del ZIP; conserva el
+  SHA-256 calculado al sellarlo para identificar el respaldo en S3. Evita la
+  relectura completa de los componentes y los recálculos del hash al cerrar.
+- **Exhaustiva:** además, relee los componentes para contrastar sus hashes y
+  verifica el hash del ZIP al revisarlo. Una copia sin cambios se comprueba una
+  sola vez por proceso, aunque el asistente consulte su estado varias veces.
+
+El valor inicial es exhaustivo. El modo básico no certifica que cada byte del
+contenido se haya releído y contrastado. No altera las comprobaciones académicas
+ni las advertencias de cursos. Un ZIP existente sellado puede reutilizarse sin
+repetir la exportación si conserva su configuración, tamaño y manifiesto.
+

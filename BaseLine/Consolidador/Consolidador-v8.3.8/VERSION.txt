@@ -1,0 +1,17 @@
+8.3.8-linux
+Origen: 8.3.0-linux; compatibilidad de plugins, lectura XML por flujo y preservacion manual de Progress Bar.
+La aceptacion E2E se registra en el informe externo del ensayo institucional.
+
+Historial de la base:
+8.2.0-linux
+Origen: 8.1.0-linux + personalización del theme global copiada de un origen elegido (global_theme_profile_source)
+Estado: versión menor sobre 8.1.0; sin origen elegido el flujo es idéntico a 8.1.0, se valida con la prueba de copias institucionales
+Origen: 8.0.0-linux + mapa de categorías destino declarado antes de escribir (CONSOLIDATION_CATEGORY_MAP=required o config/category-map.json)
+Estado: versión menor sobre la final 8.0.0; sin mapa el flujo es idéntico a 8.0.0, se valida de punta a punta con el laboratorio sintético desde MoodleWebToolkit
+Origen: 8.0.0-linux-rc13 + reconstrucción de moodle-target cuando cambian los pins sin plugins instalados
+Estado: versión final de cierre técnico; RC13 validada de punta a punta desde MoodleWebToolkit (2026-10-22), el cambio final se confirma en la prueba representativa
+Origen: 8.0.0-linux-rc12 + revisión fuzzy exigible en modo automático (CONSOLIDATION_FUZZY_REVIEW=required)
+Estado: candidata final de cierre técnico; arranque background independiente del bit ejecutable del wrapper
+Origen: 8.0.0-linux-rc11 + ejecución explícita del wrapper mediante bash en systemd y nohup
+Fuentes para aceptación: posgrados-2025-05-02-directo y pregrado-2026-03-04-directo
+RC12 conserva íntegramente restore, scheduler, workers, checkpoints, heartbeat y lógica académica de RC11

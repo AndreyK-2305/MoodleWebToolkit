@@ -110,6 +110,20 @@ class RemoteDestinationPackagesTest extends DomainTestCase
         $this->assertSame([$package->uuid, null], array_column($copias['packages'], 'source_package_uuid'));
     }
 
+    public function test_an_imported_package_remains_available_after_its_local_zip_is_released(): void
+    {
+        $package = $this->package('pregrado');
+        $this->transport->ok('copias-list', ['write_locked' => false, 'packages' => [[
+            'name' => 'pregrado.zip', 'size' => $package->size_bytes, 'sidecar_sha256' => $package->sha256,
+            'materialization' => 'IMPORTED', 'imported_at_utc' => '2026-11-23T12:00:00+00:00',
+        ]]]);
+        $listed = app(RemoteDestinationPackages::class)->list($this->server, 'campus');
+        $this->assertTrue($listed['listed']);
+        $this->assertSame('IMPORTED', $listed['packages'][0]['materialization']);
+        $this->assertSame($package->uuid, $listed['packages'][0]['source_package_uuid']);
+        $this->assertSame($package->sha256, $listed['packages'][0]['sidecar_sha256']);
+    }
+
     public function test_a_reported_hash_other_than_the_expected_one_or_an_agent_failure_is_never_success(): void
     {
         $package = $this->package('pregrado');

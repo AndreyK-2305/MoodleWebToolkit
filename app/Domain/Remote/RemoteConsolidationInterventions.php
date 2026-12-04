@@ -28,8 +28,9 @@ use Illuminate\Support\Facades\DB;
  *   plugins seals it. Consolidator rc12 and rc13 stall on that case; 8.0.0
  *   seals it by itself, and this stays as the fallback if the stage still stops.
  * - IDENTITY_REVIEW: the fuzzy identity candidates the Consolidator prepared
- *   (rc13 stops for them); the administrator decides each group in the platform
- *   and the review is applied with the Consolidator's own validator.
+ *   (rc13 stops for them); the administrator decides complete small reviews or
+ *   browses a large review and preserves every group without merging. The
+ *   Consolidator's own validator applies the audited review.
  * - THEME_SELECTION: the destination's global theme and the legacy theme
  *   decision, recorded in the Consolidator's theme policy.
  * - CATEGORY_MAP: the destination category tree the Consolidator 8.1.0 proposed
@@ -51,16 +52,18 @@ class RemoteConsolidationInterventions
 
     public const IDENTITY = 'IDENTITY_REVIEW';
 
+    public const IDENTITY_BLOCKERS = 'IDENTITY_BLOCKERS';
+
     public const THEMES = 'THEME_SELECTION';
 
     public const CATEGORY_MAP = 'CATEGORY_MAP';
 
-    public const TYPES = [self::OAUTH2, self::PLUGINS, self::IDENTITY, self::THEMES, self::CATEGORY_MAP, self::GENERIC];
+    public const TYPES = [self::OAUTH2, self::PLUGINS, self::IDENTITY, self::IDENTITY_BLOCKERS, self::THEMES, self::CATEGORY_MAP, self::GENERIC];
 
     /** Proposal pages read at most: each fits one agent answer, so a larger tree is decided on the server. */
     public const MAX_MAP_PAGES = 200;
 
-    /** Candidates shown at most: a review covers every group, so a longer one is decided on the server. */
+    /** Individual editing needs the complete review; larger reviews use paginated bulk preservation. */
     public const MAX_CANDIDATES = 200;
 
     private const THEME_MESSAGES = ['V8_THEME_SELECTION_REQUIRED', 'V8_LEGACY_THEME_DECISION_REQUIRED', 'V8_THEME_GLOBAL_NOT_AVAILABLE'];
@@ -69,7 +72,7 @@ class RemoteConsolidationInterventions
 
     /** How the timeline names each intervention. */
     public const TITLES = [self::OAUTH2 => 'configurar Google OAuth2', self::PLUGINS => 'plugins requeridos por los orígenes',
-        self::IDENTITY => 'revisar posibles identidades duplicadas', self::THEMES => 'elegir la apariencia del Moodle consolidado',
+        self::IDENTITY => 'revisar posibles identidades duplicadas', self::IDENTITY_BLOCKERS => 'revisar cuentas y correos pendientes', self::THEMES => 'elegir la apariencia del Moodle consolidado',
         self::CATEGORY_MAP => 'revisar el mapa de categorías del destino', self::GENERIC => 'el Consolidador necesita una decisión'];
 
     public function __construct(
@@ -93,6 +96,7 @@ class RemoteConsolidationInterventions
         $type = match (true) {
             in_array($stage, self::OAUTH2_STAGES, true) => self::OAUTH2,
             $stage === '03-plugins' => self::PLUGINS,
+            in_array($stage, ['04-identidades', '05-plan-usuarios'], true) => self::IDENTITY_BLOCKERS,
             $stage === '05b-readiness' && str_starts_with($message, 'V8_IDENTITY_REVIEW_REQUIRED') => self::IDENTITY,
             $stage === '05b-readiness' && collect(self::THEME_MESSAGES)->contains(fn (string $prefix): bool => str_starts_with($message, $prefix)) => self::THEMES,
             $stage === '05a-mapa-categorias' && str_starts_with($message, 'V8_CATEGORY_MAP_') => self::CATEGORY_MAP,
@@ -114,11 +118,15 @@ class RemoteConsolidationInterventions
             // Components outside the catalog are inspected and confirmed in the platform.
             $type === self::PLUGINS && ($details['unknown'] ?? []) !== [] => ['APPLY_ANSWERS', 'CONFIRM_COMPLETED'],
             // Answered in the platform; a review that could not be read is decided on the server and confirmed.
-            $type === self::IDENTITY && ($details['candidates_complete'] ?? false) === true => ['APPLY_ANSWERS', 'CONFIRM_COMPLETED'],
+            $type === self::IDENTITY && (($details['candidates_complete'] ?? false) === true || ($details['bulk_review_available'] ?? false) === true) => ['APPLY_ANSWERS', 'CONFIRM_COMPLETED'],
+            $type === self::IDENTITY_BLOCKERS => ['APPLY_ANSWERS'],
             $type === self::THEMES && ($details['themes'] ?? []) !== [] => ['APPLY_ANSWERS', 'CONFIRM_COMPLETED'],
             $type === self::CATEGORY_MAP && ($details['map_complete'] ?? false) === true => ['APPLY_ANSWERS', 'CONFIRM_COMPLETED'],
             default => ['CONFIRM_COMPLETED'],
         };
+        if (($report['restore_failure']['automatic_recovery_supported'] ?? false) === true) {
+            $details['automatic_restore_recovery'] = true;
+        }
 
         return $this->create($execution, 'consolidator.'.($stage ?? 'assistant').'.'.$run, $type, $stage, $details);
     }
@@ -168,7 +176,7 @@ class RemoteConsolidationInterventions
     {
         $presented = array_intersect_key($details, array_flip(['kind', 'stage', 'message', 'review_paths', 'instructions', 'callback_uri', 'issues',
             'needs', 'new_plugins', 'updated_plugins', 'removed_plugins', 'technical_issues', 'checkpoint_status', 'plugins_none',
-            'candidates', 'candidate_total', 'candidates_complete', 'themes', 'theme_selected', 'theme_default', 'legacy_sources', 'legacy_accepted',
+            'candidates', 'candidate_total', 'candidates_complete', 'bulk_review_available', 'candidate_review_sha256', 'automatic_restore_recovery', 'themes', 'theme_selected', 'theme_default', 'legacy_sources', 'legacy_accepted',
             'theme_profiles', 'theme_profile_source',
             'unknown', 'inspections', 'proposals', 'proposal_sha256', 'map_sources', 'existing', 'categories', 'suggestions', 'pilot', 'map_issues',
             'map_complete', 'previous_map']));
@@ -186,7 +194,10 @@ class RemoteConsolidationInterventions
             $resolutions = array_column(is_array($answers['decisions'] ?? null) ? array_filter($answers['decisions'], 'is_array') : [], 'resolution');
             $presented['answer_summary'] = ['answered_at' => is_string($answers['answered_at'] ?? null) ? $answers['answered_at'] : null,
                 'merge' => count(array_keys($resolutions, 'MERGE', true)), 'keep_separate' => count(array_keys($resolutions, 'KEEP_SEPARATE', true)),
-                'ignore' => count(array_keys($resolutions, 'IGNORE', true)), 'theme' => is_string($answers['theme'] ?? null) ? $answers['theme'] : null,
+                'ignore' => ($answers['mode'] ?? null) === 'IGNORE_ALL' ? (int) ($answers['review_total'] ?? 0) : count(array_keys($resolutions, 'IGNORE', true)), 'theme' => is_string($answers['theme'] ?? null) ? $answers['theme'] : null,
+                'kept_accounts' => (int) ($answers['kept_accounts'] ?? 0),
+                'technical_pending' => (int) ($answers['technical_pending'] ?? 0),
+                'profile_pending' => (int) ($answers['profile_pending'] ?? 0),
                 'profile_source' => is_string($answers['profile_source'] ?? null) ? $answers['profile_source'] : null,
                 'promoted' => is_array($answers['promote'] ?? null) ? count($answers['promote']) : 0,
                 'categories' => is_array($answers['nodes'] ?? null) ? count($answers['nodes']) : 0,
@@ -309,6 +320,7 @@ class RemoteConsolidationInterventions
         $target = $this->target($execution, $settings);
         $candidates = [];
         $total = null;
+        $reviewSha = null;
         while ($target !== null && count($candidates) < self::MAX_CANDIDATES) {
             try {
                 $response = $this->agent->call($target, 'identity-candidates', [(string) $settings['destination_profile'], (string) count($candidates)], 30);
@@ -317,6 +329,9 @@ class RemoteConsolidationInterventions
             }
             $page = $response->ok && is_array($response->data['candidates'] ?? null) ? $response->data['candidates'] : [];
             $total = is_int($response->data['total'] ?? null) ? $response->data['total'] : $total;
+            if (preg_match('/^[a-f0-9]{64}$/D', (string) ($response->data['review_sha256'] ?? '')) === 1) {
+                $reviewSha = $response->data['review_sha256'];
+            }
             foreach ($page as $candidate) {
                 if (is_array($candidate) && is_string($candidate['group'] ?? null) && preg_match('/^[A-Za-z0-9_.:-]{1,80}$/D', $candidate['group']) === 1) {
                     $candidates[] = $this->candidate($candidate);
@@ -327,7 +342,7 @@ class RemoteConsolidationInterventions
             }
         }
 
-        return ['candidates' => $candidates, 'candidate_total' => $total,
+        return ['candidates' => $candidates, 'candidate_total' => $total, 'candidate_review_sha256' => $reviewSha, 'bulk_review_available' => $reviewSha !== null,
             'candidates_complete' => $total !== null && $total > 0 && count($candidates) === $total];
     }
 

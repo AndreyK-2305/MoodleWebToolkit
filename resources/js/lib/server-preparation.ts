@@ -506,7 +506,7 @@ export function destinationChecklist(
             'consolidator',
             consolidatorLabel,
             'running',
-            'Desplegando el Consolidador 8.2.0…',
+            `Desplegando el Consolidador ${server.consolidator.version ?? 'verificado'}…`,
         );
     } else if (deployment === 'FAILED') {
         consolidator = item(
@@ -576,7 +576,7 @@ export function destinationChecklist(
             'profile',
             profileLabel,
             'warning',
-            `«${upgradable.id}» usa una versión anterior del Consolidador; límpielo y prepárelo para pasar a ${version}.`,
+            `«${upgradable.id}» requiere reinstalar el motor; límpielo y prepárelo para usar ${version} del Consolidador.`,
             'check',
         );
     } else if (profiles.length > 0) {
@@ -677,6 +677,7 @@ const BLOCKER_TEXT: Record<string, string> = {
     runtime_not_owned: 'el runtime no pertenece a su usuario',
     run_as_not_docker: 'su usuario no está en el grupo docker',
     engine_modified: 'el motor del runtime fue modificado',
+    engine_version_mismatch: 'el motor instalado no corresponde a la distribución seleccionada; requiere una reinstalación limpia',
     docker_unavailable: 'Docker no responde',
     compose_v2_missing: 'falta Docker Compose v2',
 };

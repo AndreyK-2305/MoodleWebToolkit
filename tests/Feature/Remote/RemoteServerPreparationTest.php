@@ -139,8 +139,27 @@ class RemoteServerPreparationTest extends DomainTestCase
         $this->assertStringNotContainsString('/var/www', (string) json_encode($audit->payload));
     }
 
+    public function test_storage_checks_do_not_delete_s3_objects_by_default(): void
+    {
+        $sha = hash('sha256', 'retained probe');
+        $key = 'mwt/_pruebas/i-0123456789abcdef0/0123456789abcdef';
+        $this->transport->ok('s3-upload-probe', ['bucket' => 'mwt-test-packages', 'region' => 'us-east-2',
+            'key' => $key, 'sha256' => $sha, 'size' => 40, 'mode' => 'write', 'read_back' => null]);
+        $this->s3->append(function (CommandInterface $command) use ($sha): Result {
+            $this->assertSame('HeadObject', $command->getName());
+
+            return new Result(['ContentLength' => 40, 'Metadata' => ['mwt-sha256' => $sha]]);
+        });
+        // Any DeleteObject would exhaust the mock handler and fail the request.
+        $this->confirmed()->post($this->route('storage/probe'))->assertRedirect();
+        $probe = $this->source->refresh()->metadata['remote_storage_probe'];
+        $this->assertTrue($probe['confirmed']);
+        $this->assertFalse($probe['deleted']);
+    }
+
     public function test_the_storage_probe_is_confirmed_and_removed_with_the_platforms_identity(): void
     {
+        config()->set('toolkit.remote.delete_storage_probes', true);
         $sha = hash('sha256', 'probe');
         $key = 'mwt/_pruebas/i-0123456789abcdef0/0123456789abcdef';
         $this->transport->ok('s3-upload-probe', ['bucket' => 'mwt-test-packages', 'region' => 'us-east-2', 'key' => $key, 'sha256' => $sha,

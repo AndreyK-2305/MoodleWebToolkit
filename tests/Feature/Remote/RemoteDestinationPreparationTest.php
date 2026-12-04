@@ -245,7 +245,7 @@ class RemoteDestinationPreparationTest extends DomainTestCase
 
         $this->actingAs($this->admin)->get(route('projects.show', $this->project->uuid))->assertInertia(fn (Assert $page) => $page
             ->where('remoteAccess.servers.0.destinations.0.upgradable', true)
-            ->where('remoteAccess.servers.0.consolidator.version', '8.2.0'));
+            ->where('remoteAccess.servers.0.consolidator.version', '8.3.8'));
         // Not over the old site, not without CONFIRMAR, not by an operator.
         foreach ([[false, 'CONFIRMAR', $this->admin], [true, null, $this->admin], [true, 'CONFIRMAR', $this->user()]] as [$reset, $confirmation, $actor]) {
             try {
@@ -276,6 +276,41 @@ class RemoteDestinationPreparationTest extends DomainTestCase
 
         $this->expectException(ToolOperationBlocked::class);
         $this->service()->start($this->server->refresh(), 'campus', $this->admin, true, 'CONFIRMAR');
+    }
+
+    public function test_an_altered_engine_is_replaced_only_by_a_confirmed_administrator_reset(): void
+    {
+        $metadata = $this->server->refresh()->metadata;
+        $metadata['remote_destinations']['campus'] = ['ready' => false, 'error_code' => null,
+            'blockers' => ['engine_modified'], 'warnings' => [], 'report' => ['tool_tree' => $this->tree, 'engine_intact' => false]];
+        $this->server->update(['metadata' => $metadata]);
+
+        foreach ([[false, 'CONFIRMAR', $this->admin], [true, null, $this->admin], [true, 'CONFIRMAR', $this->user()]] as [$reset, $confirmation, $actor]) {
+            try {
+                $this->service()->start($this->server->refresh(), 'campus', $actor, $reset, $confirmation);
+                $this->fail('Un motor alterado solo se reemplaza mediante una limpieza confirmada por un administrador.');
+            } catch (ToolOperationBlocked) {
+                $this->addToAssertionCount(1);
+            }
+        }
+        $this->assertSame([], $this->transport->scripts);
+        $this->transport->okWith('launch', fn (string $script): array => ['operation_uuid' => QueuedRemoteTransport::operationUuid($script), 'created' => true]);
+        $this->assertSame('RUNNING', $this->service()->start($this->server->refresh(), 'campus', $this->admin, true, 'CONFIRMAR')['state']);
+        $this->assertStringContainsString("'distribution={$this->tree}' 'reset=1'", $this->transport->scripts[0]);
+    }
+
+    public function test_engine_replacement_does_not_ignore_other_profile_failures(): void
+    {
+        foreach ([['engine_modified', 'env_unprotected'], ['engine_modified', 'runtime_not_owned'], ['engine_modified', 'disk_insufficient']] as $blockers) {
+            $check = ['report' => ['engine_intact' => false], 'error_code' => null, 'blockers' => $blockers];
+            $this->assertFalse(CheckRemoteDestination::upgradable($check));
+        }
+        $this->assertTrue(CheckRemoteDestination::upgradable(['report' => [], 'error_code' => null,
+            'blockers' => ['tool_tree_mismatch', 'engine_modified']]));
+        $this->assertTrue(CheckRemoteDestination::upgradable(['report' => [], 'error_code' => null,
+            'blockers' => ['engine_version_mismatch']]));
+        $this->assertFalse(CheckRemoteDestination::upgradable(['report' => [], 'error_code' => 'unreachable', 'blockers' => ['engine_modified']]));
+        $this->assertFalse(CheckRemoteDestination::upgradable(['report' => [], 'error_code' => null, 'blockers' => []]));
     }
 
     public function test_the_endpoints_launch_and_the_scheduler_observes_active_preparations(): void

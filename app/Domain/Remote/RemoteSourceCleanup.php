@@ -13,14 +13,15 @@ use Illuminate\Support\Facades\DB;
 
 /**
  * Frees the disk a remote collection used on its source server once the
- * package is no longer needed there: verified in S3 (REVIEW onwards) or the
- * Execution closed without it. The agent removes only the heavy outputs and
+ * package is verified in S3 (REVIEW onwards). Failed or cancelled exports keep
+ * their course backups and checkpoints for the next attempt. The agent removes
+ * only the heavy outputs and
  * keeps the evidence; a failed call is retried with backoff and flagged for
  * review after repeated attempts, never blocking the Execution.
  */
 class RemoteSourceCleanup
 {
-    public const STATUSES = ['REVIEW', 'COMPLETED', 'FAILED', 'CANCELLED'];
+    public const STATUSES = ['REVIEW', 'COMPLETED'];
 
     private const MANUAL_AFTER = 8;
 
@@ -115,6 +116,10 @@ class RemoteSourceCleanup
         }
         if ($operations->every(fn (RemoteOperation $operation): bool => isset($operation->evidence['cleanup']))) {
             return ['state' => 'CLEANED', 'freed_bytes' => (int) $operations->sum(fn (RemoteOperation $operation): int => (int) ($operation->evidence['cleanup']['freed_bytes'] ?? 0))];
+        }
+
+        if (in_array($execution->status, [ExecutionStatus::FAILED, ExecutionStatus::CANCELLED], true)) {
+            return ['state' => 'RETAINED', 'freed_bytes' => null];
         }
 
         return ['state' => $operations->contains(fn (RemoteOperation $operation): bool => ($operation->evidence['cleanup_pending']['manual'] ?? false) === true)

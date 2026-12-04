@@ -28,7 +28,7 @@ class RemoteCollectorExport
 
     private const PROGRESS_FIELDS = ['stage', 'total_courses', 'completed_courses', 'failed_courses', 'pending_courses',
         'created_courses', 'reused_courses', 'resumed_courses', 'adopted_courses', 'active_workers', 'percent_complete',
-        'estimated_remaining_seconds'];
+        'estimated_remaining_seconds', 'workers'];
 
     public function __construct(
         private readonly RemoteAgentOperations $operations,
@@ -39,13 +39,33 @@ class RemoteCollectorExport
     public function start(Execution $execution, Server $server, string $source, string $package, string $workers, ?User $actor): RemoteOperation
     {
         $distribution = $this->assertLaunchable($server, $source);
-
-        return $this->operations->launch($execution, $server, 'collector-'.$package, self::COMMAND, [
+        $parameters = [
             'distribution' => $distribution->distribution_sha256,
             'source' => $source,
             'package' => $package,
             'workers' => $workers,
-        ], $actor);
+        ];
+        $previousExecutionId = $execution->retried_from_execution_id;
+        for ($depth = 0; $previousExecutionId !== null && $depth < 32; $depth++) {
+            $previousExecution = Execution::query()->where('project_id', $execution->project_id)->find($previousExecutionId);
+            if ($previousExecution === null) {
+                break;
+            }
+            $previous = RemoteOperation::query()->where('execution_id', $previousExecution->id)
+                ->whereHas('execution', fn ($query) => $query->where('project_id', $execution->project_id))
+                ->where('host_id', $server->uuid)->where('command_key', self::COMMAND)
+                ->where('communication_state', 'TERMINATED')->where('manual_intervention_required', false)
+                ->where('evidence->parameters->source', $source)->where('evidence->parameters->package', $package)
+                ->where('evidence->parameters->distribution', $distribution->distribution_sha256)
+                ->whereNull('evidence->cleanup')->first();
+            if ($previous !== null && ($previous->evidence['collector']['resume_available'] ?? false) === true) {
+                $parameters['resume'] = $previous->operation_uuid;
+                break;
+            }
+            $previousExecutionId = $previousExecution->retried_from_execution_id;
+        }
+
+        return $this->operations->launch($execution, $server, 'collector-'.$package, self::COMMAND, $parameters, $actor);
     }
 
     /** The checks of a launch, usable before launching several sources so none starts alone. */
@@ -128,6 +148,7 @@ class RemoteCollectorExport
             'package_sha256' => $sha,
             'package_size' => is_array($zip) ? $zip['size'] : null,
             'package_ready' => $ready,
+            'resume_available' => ($data['resume_available'] ?? false) === true,
             'observed_at' => is_string($data['observed_at'] ?? null) ? $data['observed_at'] : null,
         ];
     }
@@ -161,9 +182,42 @@ class RemoteCollectorExport
         $kept = [];
         foreach ($fields as $field) {
             $value = $decoded[$field] ?? null;
+            if ($field === 'workers') {
+                $kept[$field] = is_array($value) ? $this->workers($value) : [];
+
+                continue;
+            }
             if (is_int($value) || is_float($value) || is_bool($value) || (is_string($value) && preg_match('/^[A-Za-z0-9 ._:+-]{0,64}$/D', $value) === 1)) {
                 $kept[$field] = $value;
             }
+        }
+
+        return $kept;
+    }
+
+    /**
+     * @param  array<mixed>  $workers
+     * @return list<array<string, int|string>>
+     */
+    private function workers(array $workers): array
+    {
+        $kept = [];
+        foreach (array_slice($workers, 0, 4) as $worker) {
+            if (! is_array($worker) || ! is_int($worker['worker'] ?? null) || $worker['worker'] < 1 || $worker['worker'] > 4
+                || ! is_int($worker['position'] ?? null) || $worker['position'] < 1
+                || ! is_int($worker['course_id'] ?? null) || $worker['course_id'] < 1) {
+                continue;
+            }
+            $item = ['worker' => $worker['worker'], 'position' => $worker['position'], 'course_id' => $worker['course_id']];
+            foreach (['course_elapsed_seconds', 'stage_elapsed_seconds'] as $field) {
+                if (is_int($worker[$field] ?? null) && $worker[$field] >= 0) {
+                    $item[$field] = $worker[$field];
+                }
+            }
+            if (is_string($worker['stage'] ?? null) && preg_match('/^[A-Za-z0-9._-]{1,64}$/D', $worker['stage']) === 1) {
+                $item['stage'] = $worker['stage'];
+            }
+            $kept[] = $item;
         }
 
         return $kept;

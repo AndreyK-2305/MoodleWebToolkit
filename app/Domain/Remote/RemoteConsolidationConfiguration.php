@@ -129,7 +129,7 @@ final class RemoteConsolidationConfiguration
                 'source_packages' => array_column(is_array($options['source_packages'] ?? null) ? $options['source_packages'] : [], 'uuid'),
                 'workers' => $options['workers'] ?? null,
                 ...(isset($options['source_project_uuid']) ? ['source_project' => $options['source_project_uuid']] : []),
-            ]);
+            ], is_string($options['distribution_key'] ?? null) ? $options['distribution_key'] : null);
         } catch (ValidationException) {
             throw new RuntimeException('El destino o un paquete de la consolidación dejó de ser válido.');
         }
@@ -145,7 +145,7 @@ final class RemoteConsolidationConfiguration
      * @param  array<string, mixed>  $input
      * @return ConsolidationSettings
      */
-    private function normalize(Project $project, array $input): array
+    private function normalize(Project $project, array $input, ?string $distributionKey = null): array
     {
         $server = is_string($input['server_uuid'] ?? null) ? $project->servers()->where('uuid', $input['server_uuid'])->first() : null;
         $uuids = $input['source_packages'] ?? null;
@@ -164,7 +164,7 @@ final class RemoteConsolidationConfiguration
         return [
             'schema_version' => self::SCHEMA, 'mode' => self::MODE, 'server_uuid' => $server->uuid,
             'destination_profile' => $input['destination_profile'], 'source_packages' => $packages, 'workers' => $workers,
-            'distribution_key' => CheckRemoteDestination::DISTRIBUTION_KEY, 'workflow_key' => self::WORKFLOW,
+            'distribution_key' => $distributionKey ?? CheckRemoteDestination::DISTRIBUTION_KEY, 'workflow_key' => self::WORKFLOW,
             ...($source === null ? [] : ['source_project_uuid' => $source->uuid]),
         ];
     }

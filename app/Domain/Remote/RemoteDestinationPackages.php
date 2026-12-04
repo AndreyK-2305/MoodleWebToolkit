@@ -34,7 +34,7 @@ class RemoteDestinationPackages
 
     /** Closed failure markers the agent prints on stderr. */
     private const FAILURES = ['DESTINATION_ALREADY_WRITTEN', 'SIDECAR_DOWNLOAD_FAILED', 'SIDECAR_INVALID', 'DESTINATION_NAME_CONFLICT',
-        'PACKAGE_NOT_FOUND', 'INSUFFICIENT_DISK', 'PACKAGE_DOWNLOAD_FAILED', 'PACKAGE_HASH_MISMATCH'];
+        'PACKAGE_NOT_FOUND', 'INSUFFICIENT_DISK', 'PACKAGE_DOWNLOAD_FAILED', 'PACKAGE_HASH_MISMATCH', 'PACKAGE_IMPORT_FAILED', 'PACKAGE_CACHE_INVALID'];
 
     public function __construct(
         private readonly RemoteServerConnections $connections,
@@ -175,7 +175,9 @@ class RemoteDestinationPackages
                         $sha = is_string($entry['sidecar_sha256'] ?? null) && preg_match('/^[0-9a-f]{64}$/D', $entry['sidecar_sha256']) === 1 ? $entry['sidecar_sha256'] : null;
                         $known = $sha === null ? null : SourcePackage::query()->where('sha256', $sha)->first(['uuid', 'name', 'source_id']);
                         $packages[] = ['name' => $entry['name'], 'size' => is_int($entry['size'] ?? null) ? $entry['size'] : null, 'sidecar_sha256' => $sha,
-                            'source_package_uuid' => $known?->uuid, 'source_id' => $known?->source_id];
+                            'source_package_uuid' => $known?->uuid, 'source_id' => $known?->source_id,
+                            'materialization' => ($entry['materialization'] ?? null) === 'IMPORTED' ? 'IMPORTED' : 'ZIP',
+                            'imported_at' => is_string($entry['imported_at_utc'] ?? null) ? $entry['imported_at_utc'] : null];
                     }
                 }
             } else {
@@ -231,7 +233,8 @@ class RemoteDestinationPackages
             if (is_array($result) && ($result['sha256'] ?? null) === $sha && is_string($result['name'] ?? null)
                 && preg_match('/^[a-z][a-z0-9_-]{0,63}\.zip$/D', $result['name']) === 1) {
                 return ['state' => 'SUCCEEDED', 'exit_code' => 0, 'error_code' => null, 'name' => $result['name'],
-                    'already_present' => ($result['already_present'] ?? false) === true];
+                    'already_present' => ($result['already_present'] ?? false) === true,
+                    'imported' => ($result['imported'] ?? false) === true, 'zip_released' => ($result['zip_released'] ?? false) === true];
             }
 
             return ['state' => 'FAILED', 'exit_code' => 0, 'error_code' => 'fetch_report_invalid'];

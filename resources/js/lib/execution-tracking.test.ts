@@ -90,6 +90,19 @@ describe('progress display', () => {
         });
     });
 
+    it('shows completed courses below one percent', () => {
+        expect(
+            progressDisplay('RUNNING', 0, {
+                completed_courses: 1,
+                total_courses: 784,
+            }),
+        ).toEqual({
+            label: '0,13 %',
+            value: 0.13,
+            active: false,
+        });
+    });
+
     it('names unmeasured states without animating stopped ones', () => {
         expect(progressDisplay('RUNNING', null).active).toBe(true);
         expect(progressDisplay('WAITING_USER_ACTION', null)).toMatchObject({

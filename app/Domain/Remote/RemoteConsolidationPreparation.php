@@ -75,6 +75,15 @@ final class RemoteConsolidationPreparation
             throw new ToolOperationBlocked('La consolidación remota requiere su configuración y el agente remoto habilitado.');
         }
         $settings = $this->configurations->settings($configuration);
+        if ($execution->retried_from_execution_id !== null) {
+            $previous = Execution::query()->where('project_id', $execution->project_id)->findOrFail($execution->retried_from_execution_id);
+            $previousSettings = $previous->toolBinding->configuration_snapshot ?? [];
+            if (($previousSettings['server_uuid'] ?? null) === $settings['server_uuid']
+                && ($previousSettings['destination_profile'] ?? null) === $settings['destination_profile']) {
+                $effective = app(RemoteConsolidationUpgrade::class)->settings($previous, $previousSettings);
+                $settings['distribution_key'] = $effective['distribution_key'] ?? $settings['distribution_key'];
+            }
+        }
         $distribution = ToolDistribution::query()->with('toolVersion')->where('key', $settings['distribution_key'])->sole();
         $this->capacity->approve($execution, self::CONTROL_PLANE_BYTES, 0, $actor);
 

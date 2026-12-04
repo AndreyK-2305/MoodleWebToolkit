@@ -497,7 +497,7 @@ describe('written destination on an earlier Consolidator', () => {
         const items = destinationChecklist(upgraded(), '1.17.3');
 
         expect(items[5].state).toBe('warning');
-        expect(items[5].detail).toContain('versión anterior del Consolidador');
+        expect(items[5].detail).toContain('requiere reinstalar el motor');
         expect(items[5].detail).toContain('la 8.2.0');
         expect(items[5].detail).not.toContain('tool_tree_mismatch');
         // An earlier successful preparation does not count: it was for the old version.

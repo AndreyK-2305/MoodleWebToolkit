@@ -26,6 +26,11 @@ class RemoteCommandRegistry
             'distribution' => '/^[0-9a-f]{64}$/D',
             'reset' => '/^[01]$/D',
         ], 'cancellable' => true],
+        'consolidator.upgrade' => ['parameters' => [
+            'destination' => '/^[a-z0-9][a-z0-9-]{1,62}$/D',
+            'distribution' => '/^[0-9a-f]{64}$/D',
+            'target' => '/^[0-9a-f]{64}$/D',
+        ], 'cancellable' => false],
         'consolidator.run' => ['parameters' => [
             'destination' => '/^[a-z0-9][a-z0-9-]{1,62}$/D',
             'distribution' => '/^[0-9a-f]{64}$/D',
@@ -36,6 +41,10 @@ class RemoteCommandRegistry
             'distribution' => '/^[0-9a-f]{64}$/D',
         ], 'cancellable' => false],
         'consolidator.identity-apply' => ['parameters' => [
+            'destination' => '/^[a-z0-9][a-z0-9-]{1,62}$/D',
+            'distribution' => '/^[0-9a-f]{64}$/D',
+        ], 'cancellable' => false],
+        'consolidator.identity-reconcile' => ['parameters' => [
             'destination' => '/^[a-z0-9][a-z0-9-]{1,62}$/D',
             'distribution' => '/^[0-9a-f]{64}$/D',
         ], 'cancellable' => false],
@@ -89,6 +98,10 @@ class RemoteCommandRegistry
         $definition = self::COMMANDS[$key] ?? null;
         if ($definition === null) {
             throw new InvalidArgumentException('La operación remota no está registrada.');
+        }
+        // The optional recovery reference is an operation identifier, never a path.
+        if ($key === 'collector.742' && array_key_exists('resume', $parameters)) {
+            $definition['parameters']['resume'] = '/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/D';
         }
         if (array_diff_key($parameters, $definition['parameters']) !== [] || array_diff_key($definition['parameters'], $parameters) !== []) {
             throw new InvalidArgumentException('Los parámetros no coinciden con la operación registrada.');

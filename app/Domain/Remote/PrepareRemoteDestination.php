@@ -70,14 +70,14 @@ class PrepareRemoteDestination
         if (! is_array($check) || ! is_string($tree)) {
             throw new ToolOperationBlocked('El perfil de destino debe superar su comprobación antes de prepararse.');
         }
-        // A profile left on an earlier Consolidator moves to the deployed one only by cleaning it:
-        // the agent re-points it before restoring the runtime, keeping the .env.
+        // An outdated or altered engine is replaced only by cleaning the destination.
+        // The agent verifies the stored distribution before restoring the runtime.
         $upgrade = ($check['ready'] ?? false) !== true && CheckRemoteDestination::upgradable($check);
         if (($check['ready'] ?? false) !== true && ! $upgrade) {
             throw new ToolOperationBlocked('El perfil de destino debe superar su comprobación antes de prepararse.');
         }
         if ($upgrade && ! $reset) {
-            throw new ToolOperationBlocked('El perfil usa una versión anterior del Consolidador: limpie el destino y prepárelo para pasar a la desplegada.');
+            throw new ToolOperationBlocked('El motor del destino debe reinstalarse: limpie el destino y prepárelo desde la distribución verificada.');
         }
         $report = is_array($check['report'] ?? null) ? $check['report'] : [];
         if (! $reset && ($report['destination_written'] ?? false) === true) {

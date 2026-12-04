@@ -71,6 +71,9 @@ class RemotePackageObjects
         }
         $metadata = $head['Metadata'] ?? [];
         $confirmed = (int) ($head['ContentLength'] ?? -1) === $size && is_array($metadata) && ($metadata['mwt-sha256'] ?? null) === $sha256;
+        if (! config('toolkit.remote.delete_storage_probes', false)) {
+            return ['confirmed' => $confirmed, 'deleted' => false, 'error_code' => $confirmed ? null : 'storage_probe_mismatch'];
+        }
         try {
             $client->deleteObject(['Bucket' => $bucket, 'Key' => $key]);
             $deleted = true;

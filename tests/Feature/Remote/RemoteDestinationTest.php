@@ -128,7 +128,7 @@ class RemoteDestinationTest extends DomainTestCase
         $check = app(CheckRemoteDestination::class)->handle($this->server, 'campus', null);
         $this->assertNull($check['error_code']);
         $report = $check['report'];
-        foreach (['env_present', 'env_protected', 'env_complete', 'env_matches_url', 'tool_present', 'engine_intact'] as $field) {
+        foreach (['env_present', 'env_protected', 'env_complete', 'env_matches_url', 'tool_present', 'engine_intact', 'engine_matches_tool'] as $field) {
             $this->assertTrue($report[$field], $field);
         }
         $this->assertSame($this->distribution->distribution_sha256, $report['tool_tree']);
@@ -188,6 +188,31 @@ class RemoteDestinationTest extends DomainTestCase
         chmod($this->root.'/destinations/campus.conf', 0600);
         $this->assertSame('destination_profile_invalid', app(CheckRemoteDestination::class)->handle($this->server, 'campus', null)['error_code']);
         $this->assertSame('destination_not_found', app(CheckRemoteDestination::class)->handle($this->server, 'otro', null)['error_code']);
+    }
+
+    public function test_repointing_a_profile_does_not_make_an_older_runtime_runnable(): void
+    {
+        $this->requireRoot();
+        DeployRemoteTool::dispatchSync($this->server->getKey(), $this->distribution->getKey(), null);
+        $runtime = $this->root.'/srv/campus';
+        $this->assertSame(0, $this->helper(['campus', '--public-url', self::URL, '--admin-email', 'admin@example.edu', '--runtime-dir', $runtime])->getExitCode());
+        $key = 'moodle-consolidador-9.0.1-linux-tree';
+        $staging = $this->root.'/tools/'.$key.'/'.str_repeat('e', 64);
+        mkdir(dirname($staging), 0755, true);
+        (new Process(['cp', '-a', $this->installedTree(), $staging]))->mustRun();
+        file_put_contents($staging.'/FILES.sha256', "\n", FILE_APPEND);
+        $newer = (string) $this->agent()->call($this->target(), 'tool-status', [$key, str_repeat('e', 64)])->data['tree_sha256'];
+        rename($staging, dirname($staging).'/'.$newer);
+        $this->assertTrue($this->agent()->call($this->target(), 'destination-repoint', [$newer])->data['destinations'][0]['repointed']);
+
+        $check = app(CheckRemoteDestination::class)->handle($this->server->refresh(), 'campus', null);
+        $this->assertTrue($check['report']['engine_intact']);
+        $this->assertFalse($check['report']['engine_matches_tool']);
+        $this->assertContains('engine_version_mismatch', $check['blockers']);
+        $response = $this->agent()->call($this->target(), 'launch', [(string) Str::uuid(), 'consolidator.run',
+            'destination=campus', 'distribution='.$newer, 'workers=1']);
+        $this->assertFalse($response->ok);
+        $this->assertSame('engine_modified', $response->errorCode);
     }
 
     public function test_the_real_preparation_runs_the_consolidator_from_the_verified_runtime(): void
@@ -628,7 +653,7 @@ class RemoteDestinationTest extends DomainTestCase
     {
         $tree = str_repeat('b', 64);
         $report = ['public_url' => self::URL, 'env_present' => true, 'env_protected' => true, 'env_complete' => true, 'env_matches_url' => true,
-            'tool_tree' => $tree, 'tool_present' => true, 'engine_intact' => true, 'docker_version' => '27.3.1', 'compose_version' => '2.29.7',
+            'tool_tree' => $tree, 'tool_present' => true, 'engine_intact' => true, 'engine_matches_tool' => true, 'docker_version' => '27.3.1', 'compose_version' => '2.29.7',
             'flock' => true, 'python3' => true, 'memory_bytes' => 2_000_000_000, 'runtime_free_bytes' => 10 * 1073741824, 'destination_written' => false,
             'run_as' => 'mwt-campus', 'run_as_docker' => true, 'runtime_owned' => true];
 
@@ -636,6 +661,10 @@ class RemoteDestinationTest extends DomainTestCase
         $this->assertSame([['runtime_not_owned', 'run_as_not_docker'], ['low_memory', 'low_disk']],
             CheckRemoteDestination::assess([...$report, 'runtime_owned' => false, 'run_as_docker' => false], $tree));
         $this->assertSame([['tool_tree_mismatch'], ['low_memory', 'low_disk']], CheckRemoteDestination::assess($report, null));
+        foreach ([false, true] as $written) {
+            $this->assertContains('engine_version_mismatch', CheckRemoteDestination::assess([...$report,
+                'engine_matches_tool' => false, 'destination_written' => $written], $tree)[0]);
+        }
         [$blockers] = CheckRemoteDestination::assess([...$report, 'compose_version' => '1.29.2', 'engine_intact' => false], $tree);
         $this->assertSame(['engine_modified', 'compose_v2_missing'], $blockers);
         // After the first write the Consolidator's own resolutions may differ from the shipped files.

@@ -104,6 +104,7 @@ class RemoteAgentUpdateTest extends DomainTestCase
         $this->presented(fn (Assert $page) => $page->where('project.can_edit', false)->where('remoteAccess.servers.0.agent_update_blocked', null));
         $sha = $this->sha();
         $this->transport->ok('version', ['agent_sha256' => str_repeat('0', 64)]);
+        $this->queueStaging();
         $this->transport->ok('version', ['agent_sha256' => $sha]);
         $this->transport->ok('version', ['agent_sha256' => $sha]);
 
@@ -113,7 +114,11 @@ class RemoteAgentUpdateTest extends DomainTestCase
             ->assertInertiaFlash('toast.type', 'success');
 
         // The installed version is asked to the agent after installing it.
-        $this->assertSame(['version', 'install', 'version'], $this->transport->subcommands());
+        $commands = $this->transport->subcommands();
+        $this->assertSame('version', array_shift($commands));
+        $this->assertSame('version', array_pop($commands));
+        $this->assertGreaterThanOrEqual(2, count($commands));
+        $this->assertSame(['install'], array_values(array_unique($commands)));
         $audit = AuditLog::query()->where('action', 'REMOTE_AGENT_UPDATED')->sole();
         $this->assertSame(['result' => 'SUCCESS', 'error_code' => null], array_intersect_key($audit->payload, ['result' => 1, 'error_code' => 1]));
         $this->assertSame($this->admin->id, $audit->actor_id);
@@ -143,13 +148,18 @@ class RemoteAgentUpdateTest extends DomainTestCase
     {
         $sha = $this->sha();
         $this->transport->error('version', 'agent_not_installed', 127);
+        $this->queueStaging();
         $this->transport->ok('version', ['agent_sha256' => $sha]);
         $this->transport->unreachable();
 
         $this->confirmed($this->admin)->post($this->url(), ['acknowledged' => true])
             ->assertSessionHasNoErrors()->assertInertiaFlash('toast.type', 'error');
 
-        $this->assertSame(['version', 'install', 'version'], $this->transport->subcommands());
+        $commands = $this->transport->subcommands();
+        $this->assertSame('version', array_shift($commands));
+        $this->assertSame('version', array_pop($commands));
+        $this->assertGreaterThanOrEqual(2, count($commands));
+        $this->assertSame(['install'], array_values(array_unique($commands)));
         $this->assertSame('agent_version_mismatch', AuditLog::query()->where('action', 'REMOTE_AGENT_UPDATED')->sole()->payload['error_code']);
     }
 
@@ -178,6 +188,13 @@ class RemoteAgentUpdateTest extends DomainTestCase
     private function sha(): string
     {
         return app(RemoteAgent::class)->distribution()['sha256'];
+    }
+
+    private function queueStaging(): void
+    {
+        foreach (str_split(base64_encode((string) gzencode((string) file_get_contents(app(RemoteAgent::class)->distribution()['path']), 9)), 32768) as $_chunk) {
+            $this->transport->ok('version', ['staged' => true]);
+        }
     }
 
     private function presented(Closure $assert): void

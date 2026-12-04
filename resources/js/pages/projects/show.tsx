@@ -18,6 +18,7 @@ import type { ReactNode } from 'react';
 import InputError from '@/components/input-error';
 import CollectorConfigurationForm from '@/components/collector-configuration-form';
 import type { CollectorLab } from '@/components/collector-configuration-form';
+import { CollectorPerformanceRecommendations } from '@/components/collector-performance-recommendations';
 import RemoteAccessPanel from '@/components/remote-access-panel';
 import RemoteCollectionForm from '@/components/remote-collection-form';
 import {
@@ -1794,6 +1795,9 @@ function PreflightStep({
                 </p>
             </CardHeader>
             <CardContent className="space-y-4">
+                {project.type === 'COLLECT' && !simulated && (
+                    <CollectorPerformanceRecommendations />
+                )}
                 {blocking.length > 0 && (
                     <BlockingChecks checks={blocking} simulated={simulated} />
                 )}
@@ -2031,9 +2035,15 @@ function ConfirmationStep({
                     <Summary
                         label="Destino"
                         value={
-                            project.instances.find(
-                                (instance) => instance.role === 'DESTINATION',
-                            )?.name ?? 'No aplica'
+                            remoteConsolidation
+                                ? `Perfil «${
+                                      (project.options as RemoteConsolidationOptions)
+                                          .destination_profile ?? 'Sin configurar'
+                                  }»`
+                                : (project.instances.find(
+                                      (instance) =>
+                                          instance.role === 'DESTINATION',
+                                  )?.name ?? 'No aplica')
                         }
                     />
                     <Summary

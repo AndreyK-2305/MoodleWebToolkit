@@ -342,19 +342,21 @@ class RemoteCollectionWorkflow
             $failed += is_int($courses['failed_courses'] ?? null) ? $courses['failed_courses'] : 0;
         }
         $progress = max(0, min(100, (int) floor($completed / $total * 100)));
-        if ($execution->status !== ExecutionStatus::RUNNING || $execution->progress === $progress) {
+        if ($execution->status !== ExecutionStatus::RUNNING) {
             return;
         }
-        DB::transaction(function () use ($execution, $exports, $progress, $total, $completed, $failed): void {
+        $payload = ['total_courses' => $total, 'completed_courses' => $completed, 'failed_courses' => $failed, 'sources' => $exports->count()];
+        DB::transaction(function () use ($execution, $exports, $progress, $total, $completed, $payload): void {
             $locked = Execution::query()->whereKey($execution->id)->lockForUpdate()->firstOrFail();
-            if ($locked->status !== ExecutionStatus::RUNNING || $locked->progress === $progress) {
+            $last = $locked->events()->where('type', 'collector.progress')->reorder('sequence', 'desc')->first();
+            if ($locked->status !== ExecutionStatus::RUNNING || ($locked->progress === $progress && $last?->payload == $payload)) {
                 return;
             }
             $locked->forceFill(['progress' => $progress])->save();
             ExecutionStep::query()->where('execution_id', $locked->id)->where('step_key', 'collection')->update(['progress' => $progress]);
             $this->events->record($locked, 'collector.progress', 'collection', progress: $progress,
                 message: 'Cursos exportados: '.$completed.' de '.$total.($exports->count() > 1 ? ' en '.$exports->count().' orígenes' : '').'.',
-                payload: ['total_courses' => $total, 'completed_courses' => $completed, 'failed_courses' => $failed, 'sources' => $exports->count()],
+                payload: $payload,
                 operation: $exports->first());
         }, attempts: 3);
     }

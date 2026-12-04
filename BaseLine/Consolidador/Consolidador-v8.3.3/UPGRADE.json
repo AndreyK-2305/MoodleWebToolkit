@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "compatible_from": ["8c9f064fe03e28e3f855121f23de01cd0f3a1f93241dcff73865f91a5bb38628"],
+  "paused_stages": ["11-plan-lote"],
+  "preserves_phase3_phase4_phase5_contracts": true
+}

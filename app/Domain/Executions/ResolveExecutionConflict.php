@@ -3,6 +3,8 @@
 namespace App\Domain\Executions;
 
 use App\Domain\Executions\DTOs\StartExecutionResult;
+use App\Domain\Remote\RemoteConsolidationPreparation;
+use App\Domain\Remote\RemoteConsolidationUpgrade;
 use App\Domain\Tools\DTOs\NormalizedToolEvent;
 use App\Enums\ConflictStatus;
 use App\Enums\ExecutionCommandType;
@@ -76,6 +78,11 @@ class ResolveExecutionConflict
                 throw ValidationException::withMessages([
                     'conflict' => 'La incidencia o ejecución cambió mientras se esperaba la decisión. Actualice el seguimiento.',
                 ]);
+            }
+
+            if (RemoteConsolidationPreparation::selected($lockedExecution->toolBinding)
+                && app(RemoteConsolidationUpgrade::class)->state($lockedExecution)['state'] === 'RUNNING') {
+                throw ValidationException::withMessages(['conflict' => 'Espere a que termine la actualización verificada del motor antes de continuar.']);
             }
 
             $details = $lockedConflict->details;

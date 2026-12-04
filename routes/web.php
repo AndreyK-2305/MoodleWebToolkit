@@ -13,6 +13,7 @@ use App\Http\Controllers\ExecutionActionController;
 use App\Http\Controllers\ExecutionController;
 use App\Http\Controllers\ExecutionEventController;
 use App\Http\Controllers\ExecutionReviewController;
+use App\Http\Controllers\IdentityReviewController;
 use App\Http\Controllers\LinkedCollectionController;
 use App\Http\Controllers\ProjectController;
 use App\Http\Controllers\ProjectWizardController;
@@ -62,6 +63,11 @@ Route::middleware(['auth', 'active', 'verified', 'password.changed'])->group(fun
     Route::post('projects/{project:uuid}/executions/{execution:uuid}/resume', [ExecutionActionController::class, 'resume'])->middleware('action.confirmed')->name('projects.executions.resume');
     Route::post('projects/{project:uuid}/executions/{execution:uuid}/consolidation/retry', [ExecutionActionController::class, 'retryConsolidation'])->middleware('action.confirmed')->name('projects.executions.consolidation.retry');
     Route::post('projects/{project:uuid}/executions/{execution:uuid}/consolidation/backup', [ExecutionActionController::class, 'backupConsolidation'])->middleware('action.confirmed')->name('projects.executions.consolidation.backup');
+    Route::post('projects/{project:uuid}/executions/{execution:uuid}/consolidation/backup-verification', [ExecutionActionController::class, 'backupVerification'])->middleware('action.confirmed')->name('projects.executions.consolidation.backup-verification');
+    Route::get('projects/{project:uuid}/executions/{execution:uuid}/consolidation/missing-files', [ExecutionActionController::class, 'missingFiles'])->name('projects.executions.consolidation.missing-files');
+    Route::post('projects/{project:uuid}/executions/{execution:uuid}/consolidation/course-recovery', [ExecutionActionController::class, 'courseRecovery'])->middleware('action.confirmed')->name('projects.executions.consolidation.course-recovery');
+    Route::post('projects/{project:uuid}/executions/{execution:uuid}/consolidation/engine-upgrade', [ExecutionActionController::class, 'upgradeEngine'])->middleware('action.confirmed')->name('projects.executions.consolidation.engine-upgrade');
+    Route::post('projects/{project:uuid}/executions/{execution:uuid}/consolidation/diagnostic', [ExecutionActionController::class, 'refreshFailure'])->middleware('action.confirmed')->name('projects.executions.consolidation.diagnostic');
     Route::post('projects/{project:uuid}/executions/{execution:uuid}/fresh-export', [ExecutionActionController::class, 'freshExport'])->middleware('action.confirmed')->name('projects.executions.fresh-export');
     Route::post('projects/{project:uuid}/executions/{execution:uuid}/proposals', [AcademicProposalController::class, 'store'])->middleware('action.confirmed')->name('projects.executions.proposals.store');
     Route::post('projects/{project:uuid}/executions/{execution:uuid}/validate', [ExecutionReviewController::class, 'validateExecution'])->middleware('action.confirmed')->name('projects.executions.validate');
@@ -69,6 +75,8 @@ Route::middleware(['auth', 'active', 'verified', 'password.changed'])->group(fun
     Route::get('projects/{project:uuid}/executions/{execution:uuid}/artifacts/{artifact}/download', [ArtifactController::class, 'download'])->name('projects.executions.artifacts.download');
     Route::post('projects/{project:uuid}/executions/{execution:uuid}/conflicts/{conflict}/plugin-inspect', [ExecutionActionController::class, 'inspectPlugin'])->middleware('action.confirmed')->name('projects.executions.conflicts.plugin-inspect');
     Route::post('projects/{project:uuid}/executions/{execution:uuid}/conflicts/{conflict}/answers', [ExecutionActionController::class, 'answerIntervention'])->middleware('action.confirmed')->name('projects.executions.conflicts.answers');
+    Route::get('projects/{project:uuid}/executions/{execution:uuid}/conflicts/{conflict}/identity-review', [IdentityReviewController::class, 'show'])->name('projects.executions.conflicts.identity-review');
+    Route::post('projects/{project:uuid}/executions/{execution:uuid}/conflicts/{conflict}/identity-review', [IdentityReviewController::class, 'prepare'])->middleware('action.confirmed')->name('projects.executions.conflicts.identity-review.prepare');
     Route::post('projects/{project:uuid}/executions/{execution:uuid}/conflicts/{conflict}/resolve', [ExecutionActionController::class, 'resolve'])->middleware('action.confirmed')->name('projects.executions.conflicts.resolve');
     Route::patch('projects/{project:uuid}/wizard/basics', [ProjectWizardController::class, 'basics'])->middleware('action.confirmed')->name('projects.wizard.basics');
     Route::put('projects/{project:uuid}/wizard/instances', [ProjectWizardController::class, 'instances'])->middleware('action.confirmed')->name('projects.wizard.instances');

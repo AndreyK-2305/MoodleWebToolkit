@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "compatible_from": ["5747682c52947ff3c9835437bedf1354f59b679c92f89642c75daf6be9d2b10d"],
+  "paused_stages": ["13-aplicar-lote"],
+  "preserves_phase3_phase4_phase5_contracts": true,
+  "preserves_applied_phase6_contracts": true
+}

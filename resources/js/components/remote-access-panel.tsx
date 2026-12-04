@@ -125,6 +125,8 @@ export type RemoteDestinationProfile = {
             sidecar_sha256: string | null;
             source_package_uuid: string | null;
             source_id: string | null;
+            materialization?: 'ZIP' | 'IMPORTED';
+            imported_at?: string | null;
         }[];
     } | null;
     fetches: {
@@ -827,6 +829,8 @@ const destinationCodes: Record<string, string> = {
     run_as_not_docker: 'el usuario RUN_AS no está en el grupo docker',
     public_url_not_https: 'la URL pública no es HTTPS',
     engine_modified: 'el motor del runtime fue modificado',
+    engine_version_mismatch:
+        'el motor instalado no corresponde a la distribución seleccionada; requiere una reinstalación limpia',
     docker_unavailable: 'Docker no responde',
     compose_v2_missing: 'falta Docker Compose v2',
     low_memory: 'menos de 4 GiB de memoria',
@@ -1107,7 +1111,7 @@ function Preparation({
     editable: boolean;
 }) {
     const form = useForm({ destination: destination.id });
-    // A profile left on an earlier Consolidator is prepared only by cleaning it.
+    // An outdated or altered engine is replaced only through a clean reset.
     const upgrade = !destination.ready && destination.upgradable === true;
     const inUse = destination.in_use || upgrade;
     const prepare = useForm({
@@ -1214,10 +1218,10 @@ function Preparation({
                                 <ul className="mt-1 list-disc pl-4">
                                     {upgrade && (
                                         <li>
-                                            El perfil usa una versión anterior
-                                            del Consolidador: al limpiarlo pasa
-                                            a la desplegada y se conserva el
-                                            .env.
+                                            El motor del destino requiere una
+                                            reinstalación. Al limpiarlo se usa
+                                            la distribución verificada y se
+                                            conserva el .env.
                                         </li>
                                     )}
                                     {destination.destination_written && (
@@ -1314,7 +1318,7 @@ function Preparation({
                                             className="text-muted-foreground block text-xs"
                                         >
                                             {upgrade
-                                                ? 'No disponible: el perfil usa una versión anterior del Consolidador.'
+                                                ? 'No disponible: el motor requiere una reinstalación desde la distribución verificada.'
                                                 : destination.destination_written
                                                   ? 'No disponible: el destino ya recibió una consolidación.'
                                                   : 'Propenso a colisiones con el sitio anterior si Caddy, el DNS y los servicios relacionados no están configurados correctamente.'}
@@ -1509,6 +1513,11 @@ function DestinationPackages({
                             className="flex flex-wrap items-center gap-2"
                         >
                             <span className="font-mono">{item.name}</span>
+                            {item.materialization === 'IMPORTED' && (
+                                <span className="text-emerald-600">
+                                    Extraído y verificado · ZIP local liberado
+                                </span>
+                            )}
                             <span className="text-muted-foreground">
                                 {mib(item.size)}
                             </span>

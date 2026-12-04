@@ -61,6 +61,12 @@ class OperatorText
         if ($text === null || trim($text) === '') {
             return null;
         }
+        if (str_starts_with($text, 'Quedan identidades bloqueadas o pendientes.')) {
+            return 'Hay cuentas pendientes de revisión. Consulte las cuentas y apruebe las correcciones necesarias en «Acciones controladas».';
+        }
+        if (str_starts_with($text, 'El plan de usuarios contiene bloqueos.')) {
+            return 'La simulación detectó cuentas con datos obligatorios incompletos u otros conflictos. Abra la revisión de cuentas en «Acciones controladas» para ver el motivo.';
+        }
         $text = self::withoutCode($text);
 
         $blocks = preg_split('/\R\s*\R/u', trim($text)) ?: [];

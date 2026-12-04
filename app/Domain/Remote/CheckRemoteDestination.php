@@ -16,7 +16,7 @@ use Illuminate\Support\Facades\DB;
  */
 class CheckRemoteDestination
 {
-    public const DISTRIBUTION_KEY = 'moodle-consolidador-8.2.0-linux-tree';
+    public const DISTRIBUTION_KEY = 'moodle-consolidador-8.3.8-linux-tree';
 
     /** Below this the Moodle 5.2.1 target, MariaDB and the restore workers compete for memory. */
     public const MIN_MEMORY_BYTES = 3_500_000_000;
@@ -25,7 +25,7 @@ class CheckRemoteDestination
     public const MIN_FREE_BYTES = 20 * 1024 * 1024 * 1024;
 
     public const FIELDS = ['destination', 'public_url', 'env_present', 'env_protected', 'env_matches_url', 'env_complete', 'tool_tree',
-        'tool_present', 'engine_intact', 'docker_version', 'compose_version', 'flock', 'python3', 'cpus', 'memory_bytes', 'runtime_free_bytes',
+        'tool_present', 'engine_intact', 'engine_matches_tool', 'docker_version', 'compose_version', 'flock', 'python3', 'cpus', 'memory_bytes', 'runtime_free_bytes',
         'target_running', 'destination_written', 'run_as', 'run_as_docker', 'runtime_owned', 'target_volumes', 'assistant_started',
         'copias_packages', 'server_profiles'];
 
@@ -64,7 +64,14 @@ class CheckRemoteDestination
     public function record(Server $server, string $destination, ?User $actor, ?array $data, ?string $errorCode): array
     {
         $report = $data === null ? null : array_intersect_key($data, array_flip(self::FIELDS));
-        $deployed = $server->metadata['remote_tools'][self::DISTRIBUTION_KEY]['tree_sha256'] ?? null;
+        $deployed = null;
+        // A paused execution may have a verified engine upgrade. Assess its actual pinned tree.
+        foreach ($server->metadata['remote_tools'] ?? [] as $key => $tool) {
+            if (is_array($tool) && str_starts_with((string) $key, 'moodle-consolidador-') && ($tool['tree_sha256'] ?? null) === ($report['tool_tree'] ?? null)) {
+                $deployed = $tool['tree_sha256'];
+                break;
+            }
+        }
         [$blockers, $warnings] = $report === null ? [[], []] : self::assess($report, is_string($deployed) ? $deployed : null);
         $ready = $report !== null && $blockers === [];
 
@@ -85,16 +92,18 @@ class CheckRemoteDestination
     }
 
     /**
-     * A profile whose only blocker is that it still points at an earlier Consolidator,
-     * usually because its site was already written and the profile was not re-pointed
-     * after a deployment. Cleaning and preparing it moves it to the deployed version.
+     * An outdated or altered engine can be replaced only by a clean reset to the
+     * verified distribution. Every other profile prerequisite must still pass.
      *
      * @param  array<string, mixed>  $check
      */
     public static function upgradable(array $check): bool
     {
+        $blockers = $check['blockers'] ?? null;
+
         return is_array($check['report'] ?? null) && ($check['error_code'] ?? null) === null
-            && ($check['blockers'] ?? null) === ['tool_tree_mismatch'];
+            && is_array($blockers) && $blockers !== []
+            && array_diff($blockers, ['tool_tree_mismatch', 'engine_modified', 'engine_version_mismatch']) === [];
     }
 
     /**
@@ -122,6 +131,7 @@ class CheckRemoteDestination
         $blockers = [];
         $required = ['env_present' => 'env_missing', 'env_protected' => 'env_unprotected', 'env_complete' => 'env_incomplete',
             'env_matches_url' => 'env_url_mismatch', 'tool_present' => 'tool_missing', 'flock' => 'flock_missing', 'python3' => 'python3_missing',
+            'engine_matches_tool' => 'engine_version_mismatch',
             // The Consolidator runs as the runtime's unprivileged owner, which reaches Docker through its group.
             'runtime_owned' => 'runtime_not_owned', 'run_as_docker' => 'run_as_not_docker'];
         foreach ($required as $field => $code) {

@@ -9,6 +9,7 @@ use App\Domain\Remote\RemoteCollectionPreparation;
 use App\Domain\Remote\RemoteCollectorExport;
 use App\Domain\Remote\RemoteConsolidationBackup;
 use App\Domain\Remote\RemoteConsolidationPreparation;
+use App\Domain\Remote\RemoteConsolidationUpgrade;
 use App\Domain\Remote\RemoteConsolidationWorkflow;
 use App\Domain\Remote\RemoteSourceCleanup;
 use App\Domain\Remote\RemoteSourcePackagePublisher;
@@ -54,6 +55,13 @@ class ReconcileRemoteOperations extends Command
                         ->whereRaw("coalesce((evidence->'consolidator'->>'final')::boolean, false) = false")
                         ->whereHas('execution', fn ($execution) => $execution->whereIn('status', ['RUNNING', 'CANCELLING'])
                             ->whereHas('toolBinding', fn ($binding) => $binding->where('adapter_key', RemoteConsolidationPreparation::ADAPTER_KEY)))
+                        ->where(fn ($due) => $due->whereNull('next_poll_at')->orWhere('next_poll_at', '<=', now()->utc()));
+                })->orWhere(function ($upgrade): void {
+                    $upgrade->where('provider_key', RemoteAgentOperations::PROVIDER)->where('communication_state', 'TERMINATED')
+                        ->where('command_key', RemoteConsolidationUpgrade::COMMAND)->where('exit_code', 0)
+                        ->where('manual_intervention_required', false)
+                        ->whereRaw("coalesce((evidence->'engine_upgrade'->>'verified')::boolean, false) = false")
+                        ->whereHas('execution', fn ($execution) => $execution->where('status', 'WAITING_USER_ACTION'))
                         ->where(fn ($due) => $due->whereNull('next_poll_at')->orWhere('next_poll_at', '<=', now()->utc()));
                 })->orWhere(function ($inspection): void {
                     // A finished plugin inspection fills the intervention the Execution waits on.

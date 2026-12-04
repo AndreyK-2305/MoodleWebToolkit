@@ -2,24 +2,33 @@
 
 namespace Tests\Feature\Remote;
 
+use App\Domain\Collector\CollectorConfiguration;
+use App\Domain\Executions\ExecutionPresenter;
 use App\Domain\Projects\ProjectWizard;
 use App\Domain\Remote\CheckRemoteDestination;
+use App\Domain\Remote\DTOs\TransportResult;
 use App\Domain\Remote\RemoteAgent;
+use App\Domain\Remote\RemoteAgentOperations;
 use App\Domain\Remote\RemoteConsolidationBackup;
 use App\Domain\Remote\RemoteConsolidationInterventions;
 use App\Domain\Remote\RemoteConsolidationPreparation;
+use App\Domain\Remote\RemoteConsolidationUpgrade;
 use App\Domain\Remote\RemoteConsolidationWorkflow;
 use App\Domain\Remote\RemotePackageObjects;
 use App\Domain\Remote\RemoteServerConnections;
 use App\Domain\Remote\S3ClientFactory;
+use App\Enums\ConflictStatus;
 use App\Enums\ConnectionStatus;
 use App\Enums\ConnectionType;
 use App\Enums\ExecutionStatus;
 use App\Enums\ExecutionStepStatus;
 use App\Enums\ProjectStatus;
+use App\Enums\RemoteCommunicationState;
+use App\Enums\RemoteFunctionalState;
 use App\Enums\ServerRole;
 use App\Enums\UserRole;
 use App\Jobs\ReconcileRemoteAgentOperation;
+use App\Jobs\UpgradeRemoteConsolidator;
 use App\Models\Artifact;
 use App\Models\AuditLog;
 use App\Models\Conflict;
@@ -31,6 +40,8 @@ use App\Models\SourcePackage;
 use App\Models\ToolDistribution;
 use App\Models\User;
 use Database\Seeders\ToolCatalogSeeder;
+use Illuminate\Bus\UniqueLock;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
@@ -311,6 +322,55 @@ class RemoteConsolidationExecutionTest extends DomainTestCase
         $this->assertSame(0, $execution->artifacts()->where('type', 'FINAL_SUMMARY')->count());
     }
 
+    public function test_failed_pilot_diagnostic_can_be_refreshed_without_advancing_or_hiding_incomplete_cleanup(): void
+    {
+        [$execution, $run] = $this->startExecution();
+        $this->queueStatus(alive: false, exit: ['exit_code' => 20, 'cancel_requested' => false, 'finished_at' => '2026-10-21T12:00:00Z']);
+        $state = ['stage' => '09-aplicar-piloto', 'status' => 'blocked', 'message' => 'La restauración falló y fue revertida.'];
+        $this->queueReport($state, written: true);
+        dispatch_sync(new ReconcileRemoteAgentOperation($run->id));
+        $conflict = $execution->conflicts()->sole();
+        $version = $conflict->version;
+        $diagnostic = ['primary_error' => 'Class "backup_nested_element" not found', 'primary_error_class' => 'Error',
+            'safe_to_retry' => false, 'course_cleanup' => 'failed: Class missing', 'temp_cleanup' => 'ok',
+            'primary_exception' => ['chain' => [['file' => '[moodle]/theme/degrade/backup/moodle2/backup_theme_degrade_plugin.class.php', 'line' => 34]]],
+            'unapproved_private_field' => 'must-not-be-stored'];
+        $this->transport->ok('consolidator-report', ['write_locked' => true, 'assistant_state_base64' => base64_encode(json_encode($state)),
+            'restore_diagnostic_base64' => base64_encode(json_encode($diagnostic)), 'observed_at' => now()->toIso8601String()]);
+        $this->post(route('projects.executions.consolidation.diagnostic', [$this->project, $execution]))->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertSame(ExecutionStatus::WAITING_USER_ACTION, $execution->fresh()->status);
+        $this->assertSame(1, $execution->remoteOperations()->count());
+        $conflict->refresh();
+        $this->assertSame($version + 1, $conflict->version);
+        $this->assertTrue($conflict->details['automatic_restore_recovery']);
+        $this->assertStringContainsString('limpieza quedó incompleta', $conflict->details['message']);
+        $this->assertSame($state['message'], $conflict->details['original_message']);
+        $detail = app(ExecutionPresenter::class)->execution($execution->fresh())['failure'];
+        $this->assertSame('RESTORE_DEPENDENCY_MISSING', $detail['code']);
+        $this->assertStringNotContainsString('must-not-be-stored', json_encode($run->fresh()->evidence));
+        $this->assertDatabaseHas('audit_logs', ['action' => 'CONSOLIDATION_FAILURE_REFRESHED', 'execution_id' => $execution->id]);
+        $this->assertSame(0, $this->transport->pending());
+    }
+
+    public function test_a_large_batch_state_can_be_refreshed_without_resuming_or_losing_the_intervention(): void
+    {
+        [$execution, $run] = $this->startExecution();
+        $this->queueStatus(alive: false, exit: ['exit_code' => 20, 'cancel_requested' => false, 'finished_at' => '2026-11-26T01:00:00Z']);
+        $this->transport->ok('consolidator-report', ['write_locked' => true, 'assistant_state_base64' => 'too_large']);
+        dispatch_sync(new ReconcileRemoteAgentOperation($run->id));
+        $conflict = $execution->conflicts()->sole();
+        $version = $conflict->version;
+        $this->queueReport(['stage' => '13-aplicar-lote', 'status' => 'waiting_manual', 'message' => 'Hay cursos pendientes.']);
+        $this->post(route('projects.executions.consolidation.diagnostic', [$this->project, $execution]))
+            ->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertSame(ExecutionStatus::WAITING_USER_ACTION, $execution->fresh()->status);
+        $this->assertSame(1, $execution->remoteOperations()->count());
+        $this->assertSame('13-aplicar-lote', $run->fresh()->evidence['consolidator']['state']['stage']);
+        $this->assertSame($version + 1, $conflict->fresh()->version);
+        $this->assertSame('13-aplicar-lote', $conflict->fresh()->details['stage']);
+        $this->assertSame(0, $this->transport->pending());
+    }
+
     public function test_a_blocked_stage_waits_for_the_administrator_and_continues_on_the_same_execution(): void
     {
         [$execution, $run] = $this->startExecution();
@@ -373,10 +433,28 @@ class RemoteConsolidationExecutionTest extends DomainTestCase
         $this->queueReport(['stage' => '04-identidades', 'status' => 'waiting_manual', 'message' => 'V8_IDENTITY_REVIEW_REQUIRED']);
         dispatch_sync(new ReconcileRemoteAgentOperation($run->id));
         $this->assertSame(ExecutionStatus::WAITING_USER_ACTION, $execution->fresh()->status);
-        $this->assertSame('CONSOLIDATOR_INTERVENTION', $execution->conflicts()->sole()->type);
+        $this->assertSame('IDENTITY_BLOCKERS', $execution->conflicts()->sole()->type);
 
         $this->post(route('projects.executions.cancel', [$this->project, $execution]), [], ['Idempotency-Key' => 'cancel-waiting'])->assertRedirect();
         $this->assertSame(ExecutionStatus::CANCELLED, $execution->fresh()->status);
+        $this->assertSame(0, $this->transport->pending());
+    }
+
+    public function test_a_rejected_start_reports_integrity_failure_without_waiting_for_a_process_report(): void
+    {
+        $this->confirm();
+        $this->transport->ok('copias-list', ['write_locked' => false, 'packages' => $this->listing()]);
+        $this->transport->error('launch', 'engine_modified');
+        $this->postJson(route('projects.executions.store', $this->project), ['configuration_version' => 2],
+            ['Idempotency-Key' => 'integrity-rejection-start'])->assertCreated();
+        $execution = $this->project->executions()->sole();
+        $run = $execution->remoteOperations()->sole();
+        $this->assertSame(RemoteCommunicationState::TERMINATED, $run->communication_state);
+        $this->assertSame(RemoteFunctionalState::FAILED, $run->functional_state);
+        $this->assertNull($run->process_id);
+        app(RemoteConsolidationWorkflow::class)->advance($run);
+        $this->assertSame(ExecutionStatus::FAILED, $execution->fresh()->status);
+        $this->assertStringContainsString('manifiesto de integridad', $execution->events()->where('type', 'consolidator.failed')->sole()->message);
         $this->assertSame(0, $this->transport->pending());
     }
 
@@ -845,13 +923,373 @@ class RemoteConsolidationExecutionTest extends DomainTestCase
         $this->assertTrue($report['write_locked']);
     }
 
-    /** @return array{Execution, RemoteOperation} */
-    private function startExecution(): array
+    public function test_identity_blockers_are_reviewed_in_pages_and_preserved_through_a_durable_step(): void
     {
-        $this->confirm();
+        [$execution, $run] = $this->startExecution();
+        $this->queueStatus(alive: false, exit: ['exit_code' => 20, 'cancel_requested' => false, 'finished_at' => '2026-11-25T01:00:00Z']);
+        $this->queueReport(['stage' => '04-identidades', 'status' => 'blocked', 'message' => 'Quedan identidades pendientes.']);
+        dispatch_sync(new ReconcileRemoteAgentOperation($run->id));
+        $conflict = $execution->conflicts()->sole();
+        $this->assertSame('IDENTITY_BLOCKERS', $conflict->type);
+        $page = ['snapshot' => str_repeat('c', 64), 'total' => 2312, 'blocking' => 1, 'pending_relink' => 2311,
+            'filtered_total' => 1, 'offset' => 0, 'items' => [], 'can_keep_all' => true];
+        $url = route('projects.executions.conflicts.identity-review', [$this->project, $execution, $conflict]);
+        $this->transport->ok('identity-blockers', $page);
+        $this->getJson($url)->assertOk()->assertJsonPath('pending_relink', 2311)->assertHeader('Cache-Control', 'no-store, private');
+        $answers = route('projects.executions.conflicts.answers', [$this->project, $execution, $conflict]);
+        $input = ['snapshot' => $page['snapshot'], 'mode' => 'KEEP_ALL', 'allow_technical' => false,
+            'justification' => 'Conservar cuentas separadas para esta prueba.', 'confirm' => true, 'conflict_version' => 1];
+        $this->transport->ok('identity-blockers', $page);
+        $this->postJson($answers, $input, ['Idempotency-Key' => 'identity-missing-approval'])->assertJsonValidationErrors('identity_review');
+        $this->assertSame('OPEN', $conflict->fresh()->status->value);
+        $this->transport->ok('identity-blockers', $page);
+        $this->postJson($answers, [...$input, 'snapshot' => str_repeat('a', 64)], ['Idempotency-Key' => 'identity-stale'])->assertJsonValidationErrors('identity_review');
+        $this->transport->ok('identity-blockers', $page);
+        $this->transport->ok('identity-blockers-submit', ['kept' => 2312, 'merged' => 0, 'excluded' => 0, 'technical_pending' => 1]);
+        $this->transport->ok('copias-list', ['write_locked' => false, 'packages' => $this->listing()]);
+        $this->queueLaunch(RemoteConsolidationWorkflow::IDENTITY_RECONCILE_COMMAND);
+        $this->postJson($answers, [...$input, 'allow_technical' => true], ['Idempotency-Key' => 'identity-approved'])->assertSuccessful();
+        $this->assertSame(ExecutionStatus::RUNNING, $execution->fresh()->status);
+        $this->assertSame(1, $execution->remoteOperations()->where('command_key', 'consolidator.identity-reconcile')->count());
+        $this->assertSame(1, $conflict->fresh()->details['answers']['technical_pending']);
+        $this->assertSame(2312, $conflict->fresh()->details['answers']['kept_accounts']);
+        $this->assertSame(0, $this->transport->pending());
+    }
+
+    public function test_large_identity_reviews_are_paged_and_can_keep_every_candidate_without_merging(): void
+    {
+        [$execution, $run] = $this->startExecution();
+        $this->queueStatus(alive: false, exit: ['exit_code' => 22, 'cancel_requested' => false, 'finished_at' => '2026-11-25T02:00:00Z']);
+        $this->queueReport(['stage' => '05b-readiness', 'status' => 'waiting_manual', 'message' => 'V8_IDENTITY_REVIEW_REQUIRED']);
+        $page = ['total' => 911, 'offset' => 0, 'review_sha256' => str_repeat('c', 64), 'candidates' => []];
+        $this->transport->ok('identity-candidates', $page);
+        dispatch_sync(new ReconcileRemoteAgentOperation($run->id));
+        $conflict = $execution->conflicts()->sole();
+        $this->assertFalse($conflict->details['candidates_complete']);
+        $this->assertTrue($conflict->details['bulk_review_available']);
+        // An existing pre-upgrade intervention can be enabled without replacing the execution.
+        $conflict->update(['details' => [...$conflict->details, 'bulk_review_available' => false, 'allowed_decisions' => ['CONFIRM_COMPLETED']]]);
+        $url = route('projects.executions.conflicts.identity-review', [$this->project, $execution, $conflict]);
+        $this->transport->ok('identity-candidates', $page);
+        $this->post($url, ['conflict_version' => 1])->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertSame(2, $conflict->fresh()->version);
+        $this->transport->ok('identity-candidates', [...$page, 'offset' => 900]);
+        $this->getJson($url.'?offset=900')->assertOk()->assertJsonPath('total', 911)->assertJsonPath('offset', 900);
+        $answers = route('projects.executions.conflicts.answers', [$this->project, $execution, $conflict]);
+        $input = ['conflict_version' => 2, 'mode' => 'IGNORE_ALL', 'review_sha256' => str_repeat('a', 64),
+            'justification' => 'Conservar todas las cuentas sin unir ni excluir.', 'confirm' => true];
+        $this->transport->ok('identity-candidates', $page);
+        $this->postJson($answers, $input, ['Idempotency-Key' => 'large-identity-stale'])->assertJsonValidationErrors('identity_review');
+        $this->transport->ok('identity-candidates', $page);
+        $this->transport->ok('identity-review-submit', ['decided' => 911]);
+        $this->transport->ok('copias-list', ['write_locked' => false, 'packages' => $this->listing()]);
+        $this->queueLaunch(RemoteConsolidationWorkflow::IDENTITY_COMMAND);
+        $this->postJson($answers, [...$input, 'review_sha256' => $page['review_sha256']], ['Idempotency-Key' => 'large-identity-keep-all'])->assertSuccessful();
+        $summary = RemoteConsolidationInterventions::present($conflict->fresh()->details)['answer_summary'];
+        $this->assertSame([0, 0, 911], [$summary['merge'], $summary['keep_separate'], $summary['ignore']]);
+        $this->assertSame(ExecutionStatus::RUNNING, $execution->fresh()->status);
+        $this->assertSame(1, $execution->remoteOperations()->where('command_key', RemoteConsolidationWorkflow::IDENTITY_COMMAND)->count());
+        $this->assertSame(0, $this->transport->pending());
+    }
+
+    public function test_profile_placeholders_require_their_own_consent_and_remain_visible(): void
+    {
+        [$execution, $run] = $this->startExecution();
+        $this->queueStatus(alive: false, exit: ['exit_code' => 20, 'cancel_requested' => false, 'finished_at' => '2026-11-25T01:00:00Z']);
+        $this->queueReport(['stage' => '05-plan-usuarios', 'status' => 'blocked', 'message' => 'El plan de usuarios contiene bloqueos.']);
+        dispatch_sync(new ReconcileRemoteAgentOperation($run->id));
+        $conflict = $execution->conflicts()->sole();
+        $page = ['snapshot' => str_repeat('c', 64), 'total' => 2437, 'affected_accounts' => 2435, 'blocking' => 126,
+            'email_blocking' => 0, 'profile_blocking' => 126, 'missing_firstname' => 3, 'missing_lastname' => 126,
+            'technical_pending' => 1, 'technical_profile_pending' => 0, 'pending_relink' => 2311, 'items' => [], 'can_keep_all' => true];
+        $url = route('projects.executions.conflicts.answers', [$this->project, $execution, $conflict]);
+        $input = ['conflict_version' => 1, 'snapshot' => $page['snapshot'], 'mode' => 'KEEP_ALL', 'allow_technical' => false,
+            'allow_profile' => false, 'justification' => 'Mantener las cuentas con etiquetas técnicas explícitas.', 'confirm' => true];
+        $this->transport->ok('identity-blockers', $page);
+        $this->postJson($url, $input, ['Idempotency-Key' => 'profile-without-consent'])->assertJsonValidationErrors('identity_review');
+        $this->transport->ok('identity-blockers', $page);
+        $this->transport->ok('identity-blockers-submit', ['kept' => 2435, 'merged' => 0, 'excluded' => 0, 'technical_pending' => 1, 'profile_pending' => 126]);
+        $this->transport->ok('copias-list', ['write_locked' => false, 'packages' => $this->listing()]);
+        $this->queueLaunch(RemoteConsolidationWorkflow::IDENTITY_RECONCILE_COMMAND);
+        $this->postJson($url, [...$input, 'allow_profile' => true], ['Idempotency-Key' => 'profile-with-consent'])->assertSuccessful();
+        $answers = $conflict->fresh()->details['answers'];
+        $this->assertSame([126, 1, 2435], [$answers['profile_pending'], $answers['technical_pending'], $answers['kept_accounts']]);
+        $presented = app(ExecutionPresenter::class)->execution($execution->fresh());
+        $this->assertSame(126, $presented['consolidation']['identity_notice']['profile_pending']);
+        $this->assertSame(0, $this->transport->pending());
+    }
+
+    public function test_an_existing_console_identity_pause_opens_as_an_audited_web_review(): void
+    {
+        [$execution, $run] = $this->startExecution();
+        $this->queueStatus(alive: false, exit: ['exit_code' => 20, 'cancel_requested' => false, 'finished_at' => '2026-11-25T01:00:00Z']);
+        $this->queueReport(['stage' => '04-identidades', 'status' => 'blocked', 'message' => 'Revisión requerida.']);
+        dispatch_sync(new ReconcileRemoteAgentOperation($run->id));
+        $conflict = $execution->conflicts()->sole();
+        $conflict->update(['type' => 'CONSOLIDATOR_INTERVENTION', 'details' => [...$conflict->details, 'kind' => 'CONSOLIDATOR_INTERVENTION',
+            'allowed_decisions' => ['CONFIRM_COMPLETED']]]);
+        $this->transport->ok('identity-blockers', ['snapshot' => str_repeat('c', 64), 'total' => 2312, 'blocking' => 1, 'items' => []]);
+        $this->post(route('projects.executions.conflicts.identity-review.prepare', [$this->project, $execution, $conflict]), ['conflict_version' => 1])
+            ->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertSame(['IDENTITY_BLOCKERS', 2, ['APPLY_ANSWERS']], [$conflict->fresh()->type, $conflict->fresh()->version, $conflict->fresh()->details['allowed_decisions']]);
+        $this->assertSame(1, AuditLog::where('action', 'IDENTITY_WEB_REVIEW_OPENED')->count());
+        $this->assertSame(ExecutionStatus::WAITING_USER_ACTION, $execution->fresh()->status);
+    }
+
+    public function test_identity_review_denies_auditors_and_cross_project_requests_before_contacting_the_server(): void
+    {
+        [$execution, $run] = $this->startExecution();
+        $this->queueStatus(alive: false, exit: ['exit_code' => 20, 'cancel_requested' => false, 'finished_at' => '2026-11-25T01:00:00Z']);
+        $this->queueReport(['stage' => '04-identidades', 'status' => 'blocked', 'message' => 'Revisión requerida.']);
+        dispatch_sync(new ReconcileRemoteAgentOperation($run->id));
+        $conflict = $execution->conflicts()->sole();
+        $this->actingAs($this->user(UserRole::AUDITOR));
+        $this->getJson(route('projects.executions.conflicts.identity-review', [$this->project, $execution, $conflict]))->assertForbidden();
+        $other = app(ProjectWizard::class)->create($this->admin, ['name' => 'Otro', 'type' => 'COLLECT']);
+        $this->actingAs($this->admin)->getJson(route('projects.executions.conflicts.identity-review', [$other, $execution, $conflict]))->assertNotFound();
+        $this->assertSame(0, $this->transport->pending());
+    }
+
+    public function test_paused_engine_upgrade_keeps_binding_and_requires_remote_verification(): void
+    {
+        [$execution, $run] = $this->startExecution(RemoteConsolidationUpgrade::SOURCE);
+        $this->queueStatus(alive: false, exit: ['exit_code' => 20, 'cancel_requested' => false, 'finished_at' => '2026-11-25T14:20:37Z']);
+        $this->queueReport(['stage' => '11-plan-lote', 'status' => 'blocked', 'message' => 'El plan contiene diez bloqueos.']);
+        dispatch_sync(new ReconcileRemoteAgentOperation($run->id));
+        $execution->refresh();
+        $binding = $execution->toolBinding->toArray();
+        $upgrade = app(RemoteConsolidationUpgrade::class);
+        $this->assertTrue($upgrade->state($execution)['available']);
+        Queue::fake();
+        $url = route('projects.executions.consolidation.engine-upgrade', [$this->project, $execution]);
+        $this->post($url, ['confirm' => false])->assertSessionHasErrors('confirm');
+        $this->post($url, ['confirm' => true])->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertSame(ExecutionStatus::WAITING_USER_ACTION, $execution->fresh()->status);
+        $this->assertFalse($upgrade->state($execution->fresh())['available']);
+        $conflict = $execution->conflicts()->where('status', 'OPEN')->sole();
+        $this->resolve($execution, $conflict, 'CONFIRM_COMPLETED', 'upgrade-still-running')->assertSessionHasErrors('conflict');
+        $this->assertSame(ConflictStatus::OPEN, $conflict->fresh()->status);
+        Queue::assertPushed(UpgradeRemoteConsolidator::class, 1);
+        $this->post($url, ['confirm' => true])->assertRedirect();
+        Queue::assertPushed(UpgradeRemoteConsolidator::class, 1);
+
+        $this->queueLaunch(RemoteConsolidationUpgrade::COMMAND);
+        $target = ToolDistribution::query()->where('key', RemoteConsolidationUpgrade::TARGET)->sole();
+        $operation = app(RemoteAgentOperations::class)->launch($execution, $this->server, 'upgrade-test',
+            RemoteConsolidationUpgrade::COMMAND, ['destination' => 'campus',
+                'distribution' => $binding['distribution_sha256'], 'target' => $target->distribution_sha256], $this->admin);
+        $operation->forceFill(['communication_state' => RemoteCommunicationState::TERMINATED,
+            'functional_state' => RemoteFunctionalState::SUCCEEDED, 'exit_code' => 0])->save();
+        $this->mock(CheckRemoteDestination::class)->shouldReceive('handle')->once()->andReturn(['ready' => true,
+            'report' => ['tool_tree' => $target->distribution_sha256, 'engine_intact' => true]]);
+        $upgrade->observe($operation->fresh());
+        $this->assertSame($binding, $execution->fresh()->toolBinding->toArray());
+        $this->assertSame('VERIFIED', $upgrade->state($execution->fresh())['state']);
+        $this->assertSame($target->key, $upgrade->settings($execution, $execution->toolBinding->configuration_snapshot)['distribution_key']);
+        $this->assertSame(ExecutionStatus::WAITING_USER_ACTION, $execution->fresh()->status);
+        $this->assertDatabaseHas('audit_logs', ['execution_id' => $execution->id, 'action' => 'CONSOLIDATOR_ENGINE_UPGRADED']);
+        $this->assertSame(0, $this->transport->pending());
+    }
+
+    public function test_basic_backup_choice_is_validated_audited_and_keeps_the_original_binding(): void
+    {
+        [$execution, $run] = $this->startExecution(RemoteConsolidationUpgrade::PACKAGING_TARGET);
+        $binding = $execution->toolBinding->toArray();
+        $run->forceFill(['evidence' => [...$run->evidence, 'consolidator' => ['state' => ['stage' => '16-paquete-sitio', 'status' => 'running']]]])->save();
+        $url = route('projects.executions.consolidation.backup-verification', [$this->project, $execution]);
+        $this->postJson($url, ['mode' => 'invalid'])->assertUnprocessable();
+        $this->assertNull($execution->fresh()->completion_summary['backup_verification'] ?? null);
+        $this->transport->queue(new TransportResult('COMPLETED', 0,
+            json_encode(['mode' => 'basic', 'paused_redundant_verifier' => true]), ''));
+        $this->post($url, ['mode' => 'basic'])->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertSame('basic', $execution->fresh()->completion_summary['backup_verification']['mode']);
+        $this->assertSame($run->operation_uuid, $execution->fresh()->completion_summary['backup_verification']['operation_uuid']);
+        $this->assertSame($binding, $execution->fresh()->toolBinding->toArray());
+        $this->assertDatabaseHas('audit_logs', ['action' => 'CONSOLIDATOR_BACKUP_VERIFICATION_SELECTED', 'execution_id' => $execution->id]);
+        $this->assertStringContainsString('unique_readonly_verifier_required', end($this->transport->scripts));
+        $this->queueStatus(alive: false, exit: ['exit_code' => 143, 'cancel_requested' => false, 'finished_at' => '2026-11-26T17:00:00Z']);
+        $this->queueReport(['stage' => '16-paquete-sitio', 'status' => 'waiting_manual', 'message' => 'Comprobación básica solicitada.'], site: ['package_sha256' => str_repeat('a', 64)]);
+        dispatch_sync(new ReconcileRemoteAgentOperation($run->id));
+        $this->assertSame(ExecutionStatus::WAITING_USER_ACTION, $execution->fresh()->status);
+        $this->assertSame(RemoteConsolidationUpgrade::BASIC_BACKUP_TARGET, app(RemoteConsolidationUpgrade::class)->state($execution->fresh())['target_key']);
+        $this->assertSame(0, $this->transport->pending());
+    }
+
+    public function test_paused_batch_upgrade_uses_verified_lineage_and_preserves_original_binding(): void
+    {
+        [$execution, $run] = $this->startExecution(RemoteConsolidationUpgrade::SOURCE);
+        $this->queueStatus(alive: false, exit: ['exit_code' => 20, 'cancel_requested' => false, 'finished_at' => '2026-11-25T19:00:00Z']);
+        $this->queueReport(['stage' => '13-aplicar-lote', 'status' => 'blocked', 'message' => 'Hay cursos pendientes.']);
+        dispatch_sync(new ReconcileRemoteAgentOperation($run->id));
+        $execution->refresh();
+        $binding = $execution->toolBinding->toArray();
+        $prior = ToolDistribution::query()->where('key', RemoteConsolidationUpgrade::TARGET)->sole();
+        $next = ToolDistribution::query()->where('key', RemoteConsolidationUpgrade::WARNINGS_TARGET)->sole();
+        $this->queueLaunch(RemoteConsolidationUpgrade::COMMAND);
+        $first = app(RemoteAgentOperations::class)->launch($execution, $this->server, 'prior-verified-upgrade',
+            RemoteConsolidationUpgrade::COMMAND, ['destination' => 'campus',
+                'distribution' => $binding['distribution_sha256'], 'target' => $prior->distribution_sha256], $this->admin);
+        $first->forceFill(['communication_state' => RemoteCommunicationState::TERMINATED,
+            'functional_state' => RemoteFunctionalState::SUCCEEDED, 'exit_code' => 0,
+            'evidence' => [...$first->evidence, 'engine_upgrade' => ['verified' => true, 'distribution_key' => $prior->key]]])->save();
+        $upgrade = app(RemoteConsolidationUpgrade::class);
+        $this->assertSame($next->key, $upgrade->state($execution)['target_key']);
+        $this->assertTrue($upgrade->state($execution)['available']);
+        Queue::fake();
+        $this->post(route('projects.executions.consolidation.engine-upgrade', [$this->project, $execution]), ['confirm' => true])
+            ->assertRedirect()->assertSessionHasNoErrors();
+        Queue::assertPushed(UpgradeRemoteConsolidator::class, fn ($job) => $job->targetKey === $next->key);
+        $this->queueLaunch(RemoteConsolidationUpgrade::COMMAND);
+        $second = app(RemoteAgentOperations::class)->launch($execution, $this->server, 'next-warning-upgrade',
+            RemoteConsolidationUpgrade::COMMAND, ['destination' => 'campus',
+                'distribution' => $prior->distribution_sha256, 'target' => $next->distribution_sha256], $this->admin);
+        $second->forceFill(['communication_state' => RemoteCommunicationState::TERMINATED,
+            'functional_state' => RemoteFunctionalState::SUCCEEDED, 'exit_code' => 0])->save();
+        $this->mock(CheckRemoteDestination::class)->shouldReceive('handle')->once()->andReturn(['ready' => true,
+            'report' => ['tool_tree' => $next->distribution_sha256, 'engine_intact' => true]]);
+        $upgrade->observe($second->fresh());
+        $this->assertSame($next->key, $upgrade->settings($execution, $execution->toolBinding->configuration_snapshot)['distribution_key']);
+        $this->assertSame($binding, $execution->fresh()->toolBinding->toArray());
+        $this->assertTrue($first->fresh()->evidence['engine_upgrade']['verified']);
+        $this->assertSame(ExecutionStatus::WAITING_USER_ACTION, $execution->fresh()->status);
+        $this->assertSame(RemoteConsolidationUpgrade::BENCHMARK_TARGET, $upgrade->state($execution->fresh())['target_key']);
+        $this->assertTrue($upgrade->state($execution->fresh())['available']);
+        $benchmark = ToolDistribution::query()->where('key', RemoteConsolidationUpgrade::BENCHMARK_TARGET)->sole();
+        $this->queueLaunch(RemoteConsolidationUpgrade::COMMAND);
+        $third = app(RemoteAgentOperations::class)->launch($execution, $this->server, 'benchmark-compatible-upgrade',
+            RemoteConsolidationUpgrade::COMMAND, ['destination' => 'campus',
+                'distribution' => $next->distribution_sha256, 'target' => $benchmark->distribution_sha256], $this->admin);
+        $third->forceFill(['communication_state' => RemoteCommunicationState::TERMINATED,
+            'functional_state' => RemoteFunctionalState::SUCCEEDED, 'exit_code' => 0])->save();
+        $this->mock(CheckRemoteDestination::class)->shouldReceive('handle')->once()->andReturn(['ready' => true,
+            'report' => ['tool_tree' => $benchmark->distribution_sha256, 'engine_intact' => true]]);
+        $upgrade->observe($third->fresh());
+        $this->assertSame($benchmark->key, $upgrade->settings($execution->fresh(), $execution->toolBinding->configuration_snapshot)['distribution_key']);
+        $this->assertSame($binding, $execution->fresh()->toolBinding->toArray());
+        $this->assertSame('VERIFIED', $upgrade->state($execution->fresh())['state']);
+        $runEvidence = $run->fresh()->evidence;
+        $runEvidence['consolidator']['state']['stage'] = '16-paquete-sitio';
+        $runEvidence['consolidator']['state']['status'] = 'blocked';
+        $run->forceFill(['evidence' => $runEvidence])->save();
+        $packaging = ToolDistribution::query()->where('key', RemoteConsolidationUpgrade::PACKAGING_TARGET)->sole();
+        $this->assertSame($packaging->key, $upgrade->state($execution->fresh())['target_key']);
+        // Queue::fake never executes the earlier job's normal unique-lock release.
+        (new UniqueLock(app('cache')->store()))->release(new UpgradeRemoteConsolidator($execution->id, $this->admin->id, $next->key));
+        $this->post(route('projects.executions.consolidation.engine-upgrade', [$this->project, $execution]), ['confirm' => true])
+            ->assertRedirect()->assertSessionHasNoErrors();
+        Queue::assertPushed(UpgradeRemoteConsolidator::class, fn ($job) => $job->targetKey === $packaging->key);
+        $this->queueLaunch(RemoteConsolidationUpgrade::COMMAND);
+        $fourth = app(RemoteAgentOperations::class)->launch($execution, $this->server, 'packaging-compatible-upgrade',
+            RemoteConsolidationUpgrade::COMMAND, ['destination' => 'campus',
+                'distribution' => $benchmark->distribution_sha256, 'target' => $packaging->distribution_sha256], $this->admin);
+        $fourth->forceFill(['communication_state' => RemoteCommunicationState::TERMINATED,
+            'functional_state' => RemoteFunctionalState::SUCCEEDED, 'exit_code' => 0])->save();
+        $this->mock(CheckRemoteDestination::class)->shouldReceive('handle')->once()->andReturn(['ready' => true,
+            'report' => ['tool_tree' => $packaging->distribution_sha256, 'engine_intact' => true]]);
+        $upgrade->observe($fourth->fresh());
+        $this->assertSame($binding, $execution->fresh()->toolBinding->toArray());
+        $this->assertSame(RemoteConsolidationUpgrade::BASIC_BACKUP_TARGET, $upgrade->state($execution->fresh())['target_key']);
+        $basic = ToolDistribution::query()->where('key', RemoteConsolidationUpgrade::BASIC_BACKUP_TARGET)->sole();
+        $this->queueLaunch(RemoteConsolidationUpgrade::COMMAND);
+        $fifth = app(RemoteAgentOperations::class)->launch($execution, $this->server, 'basic-backup-compatible-upgrade',
+            RemoteConsolidationUpgrade::COMMAND, ['destination' => 'campus',
+                'distribution' => $packaging->distribution_sha256, 'target' => $basic->distribution_sha256], $this->admin);
+        $fifth->forceFill(['communication_state' => RemoteCommunicationState::TERMINATED,
+            'functional_state' => RemoteFunctionalState::SUCCEEDED, 'exit_code' => 0])->save();
+        $this->mock(CheckRemoteDestination::class)->shouldReceive('handle')->once()->andReturn(['ready' => true,
+            'report' => ['tool_tree' => $basic->distribution_sha256, 'engine_intact' => true]]);
+        $upgrade->observe($fifth->fresh());
+        $this->assertSame($binding, $execution->fresh()->toolBinding->toArray());
+        $this->assertSame('VERIFIED', $upgrade->state($execution->fresh())['state']);
+        $this->assertSame(0, $this->transport->pending());
+    }
+
+    public function test_missing_file_evidence_is_paginated_and_read_only(): void
+    {
+        [$execution] = $this->startExecution();
+        $url = route('projects.executions.consolidation.missing-files', [$this->project, $execution]);
+        $this->getJson($url.'?offset=-1')->assertUnprocessable();
+        $this->transport->ok('consolidator-warnings', ['total_references' => 5, 'affected_courses' => 1,
+            'omitted_references' => 0, 'pending_references' => 5, 'incomplete_documents' => 0, 'items' => [
+                ['course_key' => 'COURSE-PREGRADO-AAAAAAAAAAAA', 'source' => 'pregrado', 'source_course_id' => 104,
+                    'file_id' => 17, 'filename' => 'comienza aquí.svg', 'component' => 'mod_label', 'filearea' => 'intro',
+                    'contenthash' => str_repeat('a', 40), 'classification' => 'unexpected_missing_payload_warning',
+                    'state' => 'PENDING', 'private_user_data' => 'must not leak'],
+            ]]);
+        $response = $this->getJson($url)->assertOk()->assertJsonPath('pending_references', 5)
+            ->assertJsonPath('items.0.filename', 'comienza aquí.svg')->assertJsonPath('items.0.state', 'PENDING');
+        $this->assertStringNotContainsString('must not leak', $response->getContent());
+        $this->assertSame(ExecutionStatus::RUNNING, $execution->fresh()->status);
+        $this->assertSame(1, $execution->remoteOperations()->count());
+        $this->assertSame(0, $execution->conflicts()->count());
+        $other = app(ProjectWizard::class)->create($this->admin, ['name' => 'Otro proyecto', 'type' => 'COLLECT']);
+        $this->getJson(route('projects.executions.consolidation.missing-files', [$other, $execution]))->assertNotFound();
+        $this->assertSame(0, $this->transport->pending());
+    }
+
+    public function test_provisional_groups_show_pending_review_without_exposing_member_data_or_advancing_execution(): void
+    {
+        [$execution] = $this->startExecution();
+        $url = route('projects.executions.consolidation.missing-files', [$this->project, $execution]);
+        $this->getJson($url.'?kind=unsupported')->assertUnprocessable();
+        $this->transport->ok('consolidator-warnings', ['total_groups' => 36, 'affected_courses' => 3,
+            'created_groups' => 1, 'pending_groups' => 35, 'affected_submission_rows' => 122, 'incomplete_documents' => 0,
+            'items' => [['course_key' => 'COURSE-SISTEMAS-AAAAAAAAAAAA', 'source' => 'sistemas', 'source_course_id' => 308,
+                'group_id' => 44, 'target_group_id' => 90, 'name' => 'Grupo pendiente SIS-308-44',
+                'submission_rows' => 3, 'members_created' => 0, 'manual_review_required' => true,
+                'state' => 'CREATED', 'private_members' => ['must not leak']]]]);
+        $response = $this->getJson($url.'?kind=groups')->assertOk()->assertJsonPath('total_groups', 36)
+            ->assertJsonPath('items.0.name', 'Grupo pendiente SIS-308-44')->assertJsonPath('items.0.members_created', 0);
+        $this->assertStringNotContainsString('must not leak', $response->getContent());
+        $this->assertSame(ExecutionStatus::RUNNING, $execution->fresh()->status);
+        $this->assertSame(1, $execution->remoteOperations()->count());
+        $this->assertSame(0, $execution->conflicts()->count());
+        $other = app(ProjectWizard::class)->create($this->admin, ['name' => 'Otro destino', 'type' => 'COLLECT']);
+        $this->getJson(route('projects.executions.consolidation.missing-files', [$other, $execution]).'?kind=groups')->assertNotFound();
+        $this->assertSame(0, $this->transport->pending());
+    }
+
+    public function test_empty_activity_notices_are_read_only_and_report_approval_separately_from_application(): void
+    {
+        [$execution] = $this->startExecution();
+        $url = route('projects.executions.consolidation.missing-files', [$this->project, $execution]);
+        $this->transport->ok('consolidator-warnings', ['total_references' => 3, 'affected_courses' => 2,
+            'omitted_references' => 0, 'pending_references' => 3, 'incomplete_documents' => 0,
+            'items' => [['course_key' => 'COURSE-SISTEMAS-AAAAAAAAAAAA', 'source' => 'sistemas', 'source_course_id' => 748,
+                'source_module_id' => 57668, 'module_type' => 'scorm', 'approved' => true, 'state' => 'PENDING',
+                'private_source_document' => 'must not leak']]]);
+        $response = $this->getJson($url.'?kind=modules')->assertOk()->assertJsonPath('items.0.source_module_id', 57668)
+            ->assertJsonPath('items.0.approved', true)->assertJsonPath('items.0.state', 'PENDING');
+        $this->assertStringNotContainsString('must not leak', $response->getContent());
+        $this->assertSame(ExecutionStatus::RUNNING, $execution->fresh()->status);
+        $this->assertSame(1, $execution->remoteOperations()->count());
+        $this->assertSame(0, $this->transport->pending());
+    }
+
+    public function test_course_failure_reasons_are_read_only_and_exclude_raw_logs(): void
+    {
+        [$execution] = $this->startExecution();
+        $url = route('projects.executions.consolidation.missing-files', [$this->project, $execution]);
+        $this->transport->ok('consolidator-warnings', ['total_pending_courses' => 1, 'incomplete_documents' => 0,
+            'items' => [['course_key' => 'COURSE-SISTEMAS-AAAAAAAAAAAA', 'source' => 'sistemas', 'source_course_id' => 308,
+                'code' => 'PHP_MEMORY_EXHAUSTED', 'stage' => '', 'error_class' => '', 'safe_to_retry' => null,
+                'message' => 'private SQL and password must not leak']]]);
+        $response = $this->getJson($url.'?kind=incidents')->assertOk()->assertJsonPath('total_pending_courses', 1)
+            ->assertJsonPath('items.0.code', 'PHP_MEMORY_EXHAUSTED')->assertJsonPath('items.0.safe_to_retry', null);
+        $this->assertStringNotContainsString('private SQL', $response->getContent());
+        $this->assertSame(ExecutionStatus::RUNNING, $execution->fresh()->status);
+        $this->assertSame(1, $execution->remoteOperations()->count());
+        $this->assertSame(0, $execution->conflicts()->count());
+        $this->assertSame(0, $this->transport->pending());
+    }
+
+    /** @return array{Execution, RemoteOperation} */
+    private function startExecution(?string $historicalKey = null): array
+    {
+        $this->confirm($historicalKey);
         $this->transport->ok('copias-list', ['write_locked' => false, 'packages' => $this->listing()]);
         $this->queueLaunch();
-        $this->postJson(route('projects.executions.store', $this->project), ['configuration_version' => 2],
+        $this->postJson(route('projects.executions.store', $this->project), ['configuration_version' => $this->project->fresh()->configuration->version],
             ['Idempotency-Key' => 'consolidation-start'])->assertCreated();
         $execution = $this->project->executions()->sole();
         $this->assertSame(ExecutionStatus::RUNNING, $execution->status);
@@ -859,11 +1297,23 @@ class RemoteConsolidationExecutionTest extends DomainTestCase
         return [$execution->fresh(), $execution->remoteOperations()->sole()];
     }
 
-    private function confirm(): void
+    private function confirm(?string $historicalKey = null): void
     {
         $this->put(route('projects.consolidation.remote-configuration', $this->project), $this->input())->assertRedirect()->assertSessionHasNoErrors();
+        if ($historicalKey !== null) {
+            // Build a historical revision before binding; database immutability remains enforced.
+            $historical = ToolDistribution::query()->with('toolVersion')->where('key', $historicalKey)->sole();
+            $historical->toolVersion->update(['enabled' => true]);
+            $options = $this->project->fresh()->configuration->settings['options'];
+            $options['distribution_key'] = $historicalKey;
+            app(CollectorConfiguration::class)->persist($this->project, $this->admin, $options);
+            $metadata = $this->server->fresh()->metadata;
+            $metadata['remote_tools'][$historicalKey] = ['tree_sha256' => $historical->distribution_sha256];
+            $metadata['remote_destinations']['campus']['report']['tool_tree'] = $historical->distribution_sha256;
+            $this->server->update(['metadata' => $metadata]);
+        }
         $this->post(route('projects.wizard.preflight', $this->project))->assertRedirect()->assertSessionHasNoErrors();
-        $this->post(route('projects.wizard.confirm', $this->project), ['configuration_version' => 2, 'accepted_warning_ids' => ['consolidation.oauth']])
+        $this->post(route('projects.wizard.confirm', $this->project), ['configuration_version' => $this->project->fresh()->configuration->version, 'accepted_warning_ids' => ['consolidation.oauth']])
             ->assertRedirect()->assertSessionHasNoErrors();
     }
 

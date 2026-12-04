@@ -89,7 +89,11 @@ class RemoteCollectorExportTest extends DomainTestCase
         $this->queueReport(
             status: ['state' => 'running', 'stage' => 'export', 'exit_code' => 0, 'output_directory' => '/var/lib/mwt-agent/ops/x/work/output',
                 'log_file' => '/var/lib/mwt-agent/ops/x/work/output/logs/a.log', 'collector_version' => '7.4.2-linux'],
-            progress: ['stage' => 'courses', 'total_courses' => 2, 'completed_courses' => 1, 'failed_courses' => 0],
+            progress: ['stage' => 'courses', 'total_courses' => 2, 'completed_courses' => 1, 'failed_courses' => 0,
+                'estimated_remaining_seconds' => 125, 'active_workers' => 1,
+                'workers' => [['worker' => 1, 'position' => 2, 'course_id' => 101, 'course_elapsed_seconds' => 45,
+                    'stage_elapsed_seconds' => 20, 'stage' => 'backup', 'shortname' => '/no-debe-guardarse', 'path' => '/etc/passwd'],
+                    ['worker' => 2, 'position' => -1, 'course_id' => 102]]],
         );
 
         $operation = app(RemoteCollectorExport::class)->observe($operation);
@@ -97,6 +101,9 @@ class RemoteCollectorExportTest extends DomainTestCase
         $report = $operation->evidence['collector'];
         $this->assertEquals(50, $report['percent'], 'jsonb devuelve 50.0 como 50.');
         $this->assertSame('courses', $report['progress']['stage']);
+        $this->assertSame(125, $report['progress']['estimated_remaining_seconds']);
+        $this->assertEquals([['worker' => 1, 'position' => 2, 'course_id' => 101, 'course_elapsed_seconds' => 45,
+            'stage_elapsed_seconds' => 20, 'stage' => 'backup']], $report['progress']['workers']);
         $this->assertFalse($report['package_ready']);
         $this->assertArrayNotHasKey('output_directory', $report['status']);
         $this->assertArrayNotHasKey('log_file', $report['status']);

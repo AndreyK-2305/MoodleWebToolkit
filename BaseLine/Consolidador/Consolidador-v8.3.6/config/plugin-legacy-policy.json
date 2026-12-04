@@ -1,0 +1,28 @@
+{
+  "schema_version": "1.0",
+  "rules": {
+    "block_progress": {
+      "action": "preserve_legacy_block_for_manual_review",
+      "target_component": "block_completion_progress",
+      "academic_data_changed": false,
+      "automatic_configuration_conversion": false,
+      "review_artifact": {
+        "repository": "https://github.com/deraadt/moodle-block_progress.git",
+        "commit": "6f34f5073026d3a69b7603036f6eac695d5455e9",
+        "version": 2016081800,
+        "release": "Version for Moodle 2.0 to 3.1 (final)",
+        "tree_sha256": "775e41a876cd1ed2384793a1865b7ee63c90cd14419f87b7d20a89f16866a3ad",
+        "submodules": []
+      }
+    },
+    "auth_googleoauth2": {
+      "action": "orphan_legacy_auth_uses_canonical_core_oauth2",
+      "target_component": "auth_oauth2",
+      "requires_source_code_absent": true
+    },
+    "theme_eguru": {
+      "action": "unsupported_visual_theme_uses_audited_fallback",
+      "target_component": "theme_boost"
+    }
+  }
+}

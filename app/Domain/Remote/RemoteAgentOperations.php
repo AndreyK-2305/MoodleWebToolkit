@@ -56,7 +56,8 @@ class RemoteAgentOperations
 
     /** Definitive launch rejections: retrying cannot change the answer. */
     private const REJECTED_LAUNCH = ['launcher_unavailable', 'unregistered_command', 'invalid_parameter',
-        'duplicate_parameter', 'invalid_operation_uuid', 'invalid_arguments'];
+        'duplicate_parameter', 'invalid_operation_uuid', 'invalid_arguments', 'invalid_resume_operation',
+        'resume_not_available', 'resume_source_mismatch', 'collector_lock_unavailable', 'engine_modified'];
 
     public function __construct(
         private readonly RemoteServerConnections $connections,
@@ -177,7 +178,7 @@ class RemoteAgentOperations
         $this->collectLogs($operation, $target, $data, $exit !== null && ! $alive);
 
         if ($exit !== null && ! $alive) {
-            return $this->terminate($operation, $exit);
+            return $this->terminate($operation, $exit, $data['failure_tail_base64'] ?? null);
         }
         if ($alive) {
             if (is_string(($operation->fresh()->evidence ?? [])['cancel_requested_at'] ?? null) && ($data['cancel_requested'] ?? false) !== true) {
@@ -320,14 +321,18 @@ class RemoteAgentOperations
     }
 
     /** @param array<string, mixed> $exit */
-    private function terminate(RemoteOperation $operation, array $exit): RemoteOperation
+    private function terminate(RemoteOperation $operation, array $exit, mixed $encodedTail = null): RemoteOperation
     {
         $code = $exit['exit_code'] ?? null;
         if (! is_int($code)) {
             return $this->lost($operation, 'exit_evidence_invalid');
         }
 
-        return DB::transaction(function () use ($operation, $exit, $code): RemoteOperation {
+        $tail = is_string($encodedTail) && strlen($encodedTail) <= 16000 ? base64_decode($encodedTail, true) : false;
+        $detail = is_string($tail) && strlen($tail) <= 9000
+            ? mb_substr($this->redactor->redactString(mb_convert_encoding($tail, 'UTF-8', 'UTF-8')), -8000) : null;
+
+        return DB::transaction(function () use ($operation, $exit, $code, $detail): RemoteOperation {
             $locked = RemoteOperation::query()->whereKey($operation->getKey())->lockForUpdate()->firstOrFail();
             if ($locked->communication_state === RemoteCommunicationState::TERMINATED) {
                 return $locked;
@@ -339,6 +344,9 @@ class RemoteAgentOperations
             };
             $evidence = $locked->evidence ?? [];
             $evidence['exit'] = $exit;
+            if ($code !== 0 && $detail !== null) {
+                $evidence['failure_tail'] = $detail;
+            }
             $locked->forceFill([
                 'communication_state' => RemoteCommunicationState::TERMINATED,
                 'functional_state' => $functional,

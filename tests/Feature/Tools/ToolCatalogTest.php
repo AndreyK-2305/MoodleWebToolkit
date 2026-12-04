@@ -17,12 +17,23 @@ use Tests\Feature\Domain\DomainTestCase;
 
 class ToolCatalogTest extends DomainTestCase
 {
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        config([
+            'toolkit.features.recolector_742.enabled' => false,
+            'toolkit.features.consolidador_800.enabled' => false,
+            'toolkit.features.integrador_115.enabled' => false,
+        ]);
+    }
+
     public function test_verified_final_distributions_are_registered_with_compatibility_gates_closed(): void
     {
         $this->seed(ToolCatalogSeeder::class);
 
         $recolector = Tool::query()->where('key', 'moodle-recolector')->firstOrFail()->versions()->where('version', '7.4.2-linux')->firstOrFail();
-        $consolidador = Tool::query()->where('key', 'moodle-consolidador')->firstOrFail()->versions()->where('version', '8.2.0-linux')->firstOrFail();
+        $consolidador = Tool::query()->where('key', 'moodle-consolidador')->firstOrFail()->versions()->where('version', '8.3.2-linux')->firstOrFail();
         $integrador = Tool::query()->where('key', 'moodle-integrador-incremental')->firstOrFail()->versions()->where('version', '1.1.5-linux')->firstOrFail();
 
         $this->assertFalse($recolector->enabled);
@@ -110,7 +121,12 @@ class ToolCatalogTest extends DomainTestCase
 
         $this->seed(ToolCatalogSeeder::class);
         $this->assertTrue($recolector->fresh()->enabled);
-        $this->assertFalse(ToolVersion::query()->where('version', '8.2.0-linux')->sole()->enabled);
+        $this->assertFalse(ToolVersion::query()->where('version', '8.3.2-linux')->sole()->enabled);
+        $this->assertFalse(ToolVersion::query()->where('version', '8.3.1-linux')->sole()->enabled);
+        $this->assertFalse(ToolVersion::query()->where('version', '8.3.0-linux')->sole()->enabled);
+        foreach (['8.3.0-linux', '8.3.1-linux'] as $retired) {
+            $this->assertSame(ToolCompatibilityStatus::BLOCKED, ToolVersion::query()->where('version', $retired)->sole()->compatibilities()->sole()->status);
+        }
 
         // Another tree under the same version is a different release: it starts closed again.
         $recolector->forceFill(['tree_sha256' => str_repeat('0', 64)])->save();

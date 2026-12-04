@@ -114,7 +114,29 @@ La descarga queda en `artifact_downloads` y en auditoría (`delivery: S3_PRESIGN
 
 El agente 1.4.0 añade `cleanup <operación>`. Sobre una operación terminada (con `exit.json` y sin proceso vivo) borra solo lo pesado: el ZIP, el árbol de trabajo `.moodle-collector-work-<paquete>` y `tmp/` del Recolector, y `audit/` de la publicación. Conserva `launch.json`, `exit.json`, los logs, el sidecar SHA-256 y el `status.json`, y deja `cleanup.json` con los bytes liberados. Valida todas las rutas antes de tocar nada: un enlace en cualquiera de ellas aborta sin borrar. No cruza sistemas de archivos y es idempotente.
 
-La plataforma (`RemoteSourceCleanup`) lo pide cuando el paquete ya no hace falta en el origen: verificado en S3 (`REVIEW` en adelante) o cuando la Ejecución se cerró sin él (`FAILED`/`CANCELLED`). Si el servidor no responde, reintenta con backoff (1 min a 1 h) sin bloquear la revisión, y lo marca para revisión tras 8 intentos. La Ejecución muestra el espacio liberado.
+La plataforma (`RemoteSourceCleanup`) lo pide una vez verificado el paquete en S3 (`REVIEW` o `COMPLETED`). Los intentos `FAILED` o `CANCELLED` conservan el trabajo para reanudar; no disparan limpieza automática. Si el servidor no responde al limpiar un paquete verificado, reintenta con backoff (1 min a 1 h) sin bloquear la revisión, y lo marca para revisión tras 8 intentos. La Ejecución muestra el espacio liberado o el trabajo conservado.
+
+### Recomendaciones antes de recolectar
+
+El preflight de un proyecto de recolección real muestra una guía desplegable para el administrador antes de ejecutar las comprobaciones. Incluye memoria y duración de PHP CLI, índices y estadísticas de PostgreSQL, paquetes SQL y buffer pool de MariaDB, capacidad para MBZ/ZIP/temporales y equilibrio entre workers y rendimiento de EBS. Se muestra tanto con un preflight pendiente como con resultados existentes.
+
+Los valores usados en las pruebas (PHP `1024M`, MariaDB `max_allowed_packet=256M` y un buffer pool de `16G` en una instancia de `32 GiB`) se presentan como referencias que deben dimensionarse para cada origen. La guía enlaza documentación oficial y explica que los límites de subida web no aceleran la recolección por CLI. Es informativa: no ejecuta ajustes, no afirma haber medido esos parámetros y no cambia las comprobaciones, advertencias aceptables ni la confirmación del preflight.
+
+### Motivos de fallo en la plataforma (agente 1.19.0)
+
+La página de ejecución ofrece **Ver motivo del fallo** junto al reintento de recolección o consolidación. El detalle muestra la etapa, la causa registrada, una acción sugerida y un apartado técnico desplegable. Las credenciales se ocultan antes de presentar o persistir el diagnóstico.
+
+El agente conserva un fragmento acotado del final de los registros de cada operación fallida, incluso cuando la plataforma estuvo desconectada y no alcanzó a leer todo el historial. En recolección captura además los errores fatales de PHP aunque Moodle desactive su presentación, sin modificar la configuración permanente de PHP ni la distribución del Recolector. Los intentos anteriores muestran la evidencia que ya habían registrado; no se inventa una causa cuando falta información.
+
+### Recuperación de cursos completados (agente 1.18.0)
+
+Después de un fallo, **Reanudar recolección** crea otro intento con sus propios registros y reutiliza el trabajo conservado. El backend selecciona únicamente un intento anterior del mismo proyecto, servidor, perfil, paquete y distribución verificada. El agente vuelve a comprobar la identidad y que el proceso anterior terminó. La referencia de recuperación es un UUID; no se aceptan rutas del cliente.
+
+El agente transfiere la carpeta de trabajo con un único cambio de nombre en el mismo sistema de archivos, sin duplicar los MBZ. Mantiene un bloqueo durante la ejecución y conserva los registros y la salida del intento anterior. El Recolector 7.4.2 valida su manifiesto y checkpoints: los cursos completos compatibles se cuentan como reutilizados; las copias incompletas se regeneran. La pantalla distingue cursos reutilizados de nuevos. Si falla antes de transferir el trabajo, el siguiente intento también puede localizarlo en los antecesores del mismo proyecto.
+
+Los intentos que una versión anterior ya limpió no pueden recuperar esas copias. En ellos se muestra **Reintentar recolección** y se avisa que es necesario generarlas otra vez. La recuperación de cursos no omite la validación del paquete ni corrige por sí sola errores de almacenamiento o de Moodle.
+
+El instalador transfiere el agente comprimido en partes acotadas y comprueba el SHA-256 del archivo completo antes de instalarlo. Las pruebas del agente ejercitan un fallo controlado, recuperación sin recrear el MBZ válido, regeneración de una copia incompleta, rechazo de otro paquete y exclusión de intentos simultáneos.
 
 Para que el agente quepa en una sola llamada de instalación, ahora viaja comprimido (gzip + base64, unos 14 KB). El SHA-256 se sigue verificando sobre el archivo descomprimido.
 
